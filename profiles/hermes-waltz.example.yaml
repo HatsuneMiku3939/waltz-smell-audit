@@ -1,0 +1,136 @@
+# Example repository audit profile for hermes-waltz
+# Copy to ~/.config/waltz-smell-audit/profiles/hermes-waltz.yaml and set repo_path.
+name: hermes-waltz
+repo_path: ~/path/to/hermes-waltz
+
+languages:
+  - python
+  - javascript
+  - sql
+
+scan_roots:
+  python:
+    - waltz
+    - dashboard
+    - __init__.py
+  javascript:
+    - desktop/src
+
+exclude_paths:
+  - tests/**
+  - compat/**
+  - desktop/plugin.js
+  - dashboard/dist/**
+  - "**/__pycache__/**"
+  - .venv/**
+
+# Stage-specific agy model overrides (validated against `agy models`)
+models:
+  stage1_scan: gemini-4-hydrogen-low
+  stage2_verify: gemini-4-neon-medium
+  stage4_plan: gemini-4-neon-high
+
+deterioration:
+  # Reopen ignored quantitative findings if metric grows by >= 20%
+  metric_growth_ratio: 0.20
+  # Reopen ignored qualitative findings if target file LOC grows by >= 20%
+  file_loc_growth_ratio: 0.20
+  # Any increase in count-based violations (cycles, security hits) reopens immediately
+  reopen_on_any_count_increase: true
+
+architecture:
+  # Ordered from outer/entry layers to inner core; only listed targets are allowed
+  layers:
+    root:
+      match: ["__root__"]
+      allow: ["hermes_adapter"]
+    dashboard:
+      match: ["dashboard", "dashboard.*"]
+      allow: ["kernel", "sources", "hermes_adapter.db_path"]
+    hermes_adapter:
+      match: ["waltz.hermes_adapter", "waltz.hermes_adapter.*"]
+      allow: ["kernel", "sources"]
+    sources:
+      match: ["waltz.sources", "waltz.sources.*"]
+      allow: ["kernel"]
+    kernel:
+      match: ["waltz.kernel", "waltz.kernel.*"]
+      allow: []
+
+  forbidden_external_imports:
+    kernel:
+      - hermes_cli
+      - gateway
+      - tools
+      - agent
+      - plugins
+      - tui_gateway
+      - hermes_constants
+      - fastapi
+      - httpx
+      - urllib
+      - http
+      - subprocess
+    sources:
+      - hermes_cli
+      - gateway
+      - fastapi
+      - subprocess
+
+  forbid_runtime_cycles: true
+
+  thresholds:
+    max_file_loc: 800
+    max_function_loc: 120
+    max_frontend_component_loc: 800
+    warn_cross_module_private_imports: true
+
+security_boundaries:
+  # Declarative AST/regex checks for known high-risk boundaries
+  forbidden_patterns:
+    - id: no-shell-true
+      description: Avoid subprocess calls with shell=True
+      pattern: 'shell\s*=\s*True'
+      paths: ["waltz/**/*.py", "dashboard/**/*.py"]
+      severity: critical
+    - id: no-yolo-flag
+      description: Never invoke hermes chat with --yolo (breaks approval policy)
+      pattern: '--yolo'
+      paths: ["waltz/**/*.py", "dashboard/**/*.py"]
+      severity: critical
+    - id: no-sql-fstring
+      description: Avoid f-string interpolation directly inside sqlite execute()
+      pattern: 'execute\(\s*f["'']'
+      paths: ["waltz/**/*.py", "dashboard/**/*.py"]
+      severity: major
+
+test_coverage:
+  # Static 1:1 mirror check: waltz/<pkg>/<mod>.py -> tests/waltz/<pkg>/test_<mod>.py
+  mirror_rules:
+    - source_root: waltz
+      test_root: tests/waltz
+      ignore_files:
+        - "__init__.py"
+        - "ports.py"
+    - source_root: dashboard
+      test_root: tests/dashboard
+      ignore_files:
+        - "__init__.py"
+  # Optional dynamic coverage threshold when --with-cov is passed
+  pytest_cmd: [".venv/bin/pytest", "--cov=waltz", "--cov=dashboard", "--cov-report=json"]
+  min_module_line_coverage: 70.0
+
+code_smells:
+  # Map packages to conditional reference categories from barlevysh/code-smells-skill
+  always_categories:
+    - naming
+    - structure
+    - error-handling
+    - data
+    - security
+  conditional_categories:
+    sql: ["waltz/kernel/store/**"]
+    concurrency: ["waltz/kernel/engine.py", "waltz/hermes_adapter/scheduler_runner.py", "waltz/hermes_adapter/plugin.py"]
+    oop: ["waltz/kernel/**", "waltz/hermes_adapter/**", "waltz/sources/**"]
+    functional: ["desktop/src/**"]
+  batch_max_tokens: 35000

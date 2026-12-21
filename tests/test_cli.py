@@ -1,0 +1,442 @@
+"""End-to-end CLI tests for exit codes (0/2/1) and JSON output contract."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from waltz_smell_audit.cli import main
+
+
+def test_cli_scan_pending_triage_roundtrip(tmp_path: Path, capsys) -> None:
+    repo = tmp_path / "repo"
+    (repo / "pkg").mkdir(parents=True)
+    (repo / "pkg" / "mod.py").write_text(
+        "import subprocess\nsubprocess.run('ls', shell=True)\n", encoding="utf-8"
+    )
+
+    profile = tmp_path / "profile.yaml"
+    profile.write_text(
+        f"""
+name: testrepo
+repo_path: {repo}
+scan_roots:
+  python: [pkg]
+security_boundaries:
+  forbidden_patterns:
+    - id: no-shell-true
+      description: No shell=True
+      pattern: 'shell\\s*=\\s*True'
+      paths: ['pkg/**/*.py']
+      severity: critical
+""",
+        encoding="utf-8",
+    )
+    db = tmp_path / "audit.db"
+
+    # 1. Unknown profile -> exit 2
+    assert main(["pending", "--profile", "does-not-exist", "--db", str(db), "--json"]) == 2
+    capsys.readouterr()
+
+    # 2. Scan -> exit 0
+    assert main(["scan", "--profile", str(profile), "--arch-only", "--db", str(db), "--json"]) == 0
+    scan_out = json.loads(capsys.readouterr().out)
+    assert scan_out["pending_count"] == 1
+
+    # 3. Pending -> exit 0
+    assert main(["pending", "--profile", str(profile), "--db", str(db), "--json"]) == 0
+    pending_out = json.loads(capsys.readouterr().out)
+    finding = pending_out["findings"][0]
+    assert finding["rule_id"] == "no-shell-true"
+
+    # 4. Triage with wrong snapshot -> exit 2 (STALE_SNAPSHOT)
+    assert (
+        main(
+            [
+                "triage",
+                "--id",
+                finding["id"],
+                "--snapshot",
+                "wrong-sha",
+                "--action",
+                "ignore",
+                "--reason",
+                "test",
+                "--db",
+                str(db),
+                "--json",
+            ]
+        )
+        == 2
+    )
+    err_out = json.loads(capsys.readouterr().out)
+    assert err_out["code"] == "STALE_SNAPSHOT"
+
+    # 5. Triage with matching snapshot -> exit 0
+    assert (
+        main(
+            [
+                "triage",
+                "--id",
+                finding["id"],
+                "--snapshot",
+                finding["snapshot_hash"],
+                "--action",
+                "ignore",
+                "--reason",
+                "accepted",
+                "--db",
+                str(db),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    # 6. Pending now hides ignored item
+    assert main(["pending", "--profile", str(profile), "--db", str(db), "--json"]) == 0
+    pending_after = json.loads(capsys.readouterr().out)
+    assert pending_after["pending_count"] == 0
+    assert pending_after["ignored_hidden_count"] == 1
+
+
+def _init_git_repo(repo: Path) -> None:
+    import subprocess
+
+    subprocess.run(["git", "init", "-b", "master"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+
+
+def test_cli_review_skips_when_no_profile_matches(tmp_path: Path, capsys) -> None:
+    repo = tmp_path / "unmatched"
+    repo.mkdir()
+    profiles_dir = tmp_path / "profiles"
+    profiles_dir.mkdir()
+
+    code = main(
+        [
+            "review",
+            "--repo",
+            str(repo),
+            "--base",
+            "master",
+            "--profiles-dir",
+            str(profiles_dir),
+            "--json",
+        ]
+    )
+    assert code == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "skipped"
+    assert out["reason"] == "no_matching_profile"
+
+
+def test_cli_review_worktree_auto_match_and_classification(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    import subprocess
+
+    from waltz_smell_audit.models import RawFinding
+    from waltz_smell_audit.stage12 import Stage12Result
+
+    repo = tmp_path / "main_repo"
+    (repo / "pkg").mkdir(parents=True)
+    (repo / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    # Pre-existing violation in untouched file (must be filtered out of diff review)
+    (repo / "pkg" / "untouched.py").write_text(
+        "import subprocess\nsubprocess.run('ls', shell=True)\n", encoding="utf-8"
+    )
+    (repo / "pkg" / "a.py").write_text("from pkg import b\n", encoding="utf-8")
+    (repo / "pkg" / "b.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _init_git_repo(repo)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    # Create a linked task worktree (as in 표준 PR 절차)
+    wt = tmp_path / "wt_task"
+    subprocess.run(
+        ["git", "worktree", "add", "-b", "task/test", str(wt), "master"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    # Modify only pkg/b.py to introduce a runtime cycle with pkg/a.py (anchor is pkg.a)
+    (wt / "pkg" / "b.py").write_text("from pkg import a\nVALUE = 2\n", encoding="utf-8")
+
+    profiles_dir = tmp_path / "profiles"
+    profiles_dir.mkdir()
+    (profiles_dir / "demo.yaml").write_text(
+        f"""
+name: demo
+repo_path: {repo}
+scan_roots:
+  python: [pkg]
+security_boundaries:
+  forbidden_patterns:
+    - id: no-shell-true
+      description: No shell=True
+      pattern: 'shell\\s*=\\s*True'
+      paths: ['pkg/**/*.py']
+      severity: critical
+test_coverage:
+  mirror_rules:
+    - source_root: pkg
+      test_root: tests/pkg
+      ignore_files: ['__init__.py']
+""",
+        encoding="utf-8",
+    )
+
+    def _fake_stage12(profile, current_snapshots, prev_snapshots, **kwargs):
+        assert profile.repo_path == wt.resolve()
+        assert kwargs["explicit_files"] == ["pkg/b.py"]
+        assert kwargs["diff_base_ref"] == "master"
+        return Stage12Result(
+            findings=[
+                RawFinding(
+                    stage="code_smell",
+                    rule_id="long-param-list",
+                    category="structure",
+                    severity="major",
+                    confidence="high",
+                    file_path="pkg/b.py",
+                    symbol_name="fn",
+                    summary="Too many parameters",
+                    evidence_quote="VALUE = 2",
+                ),
+                RawFinding(
+                    stage="code_smell",
+                    rule_id="minor-naming-nit",
+                    category="naming",
+                    severity="style",
+                    confidence="medium",
+                    file_path="pkg/b.py",
+                    symbol_name="VALUE",
+                    summary="Style nit",
+                    evidence_quote="VALUE = 2",
+                ),
+            ],
+            scanned_files=["pkg/b.py"],
+            stats={"changed_files": 1, "kept": 2},
+        )
+
+    monkeypatch.setattr("waltz_smell_audit.cli.run_stage1_and_stage2", _fake_stage12)
+
+    nonexistent_db = tmp_path / "does_not_exist.db"
+    code = main(
+        [
+            "review",
+            "--repo",
+            str(wt),
+            "--base",
+            "master",
+            "--profiles-dir",
+            str(profiles_dir),
+            "--db",
+            str(nonexistent_db),
+            "--json",
+        ]
+    )
+    assert code == 0
+    # Strictly read-only: must never create DB or lock file
+    assert not nonexistent_db.exists()
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "ok"
+    assert out["profile"] == "demo"
+    assert out["changed_files"] == ["pkg/b.py"]
+    assert out["ignored_hidden_count"] == 0
+
+    # Untouched file's no-shell-true must NOT appear; runtime-cycle involving pkg/b.py MUST appear
+    blocking_rules = {f["rule_id"] for f in out["blocking_findings"]}
+    assert "runtime-cycle" in blocking_rules
+    assert "no-shell-true" not in blocking_rules
+
+    # Advisory has missing-mirror-test (Stage 0) + long-param-list (Stage 1/2 major); style is suppressed
+    advisory_rules = {f["rule_id"] for f in out["advisory_findings"]}
+    assert advisory_rules == {"missing-mirror-test", "long-param-list"}
+    assert out["suppressed_count"] == 1
+
+
+def test_cli_review_hides_ignored_and_resurfaces_on_deterioration(tmp_path: Path, capsys) -> None:
+    import subprocess
+
+    repo = tmp_path / "repo"
+    (repo / "pkg").mkdir(parents=True)
+    base_lines = "\n".join(f"LINE_{i} = {i}" for i in range(10))
+    (repo / "pkg" / "mod.py").write_text(
+        f'DOC = "without --yolo"\n{base_lines}\n',
+        encoding="utf-8",
+    )
+    _init_git_repo(repo)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    profiles_dir = tmp_path / "profiles"
+    profiles_dir.mkdir()
+    profile = profiles_dir / "demo.yaml"
+    profile.write_text(
+        f"""
+name: demo
+repo_path: {repo}
+scan_roots:
+  python: [pkg]
+security_boundaries:
+  forbidden_patterns:
+    - id: no-yolo-flag
+      description: No --yolo
+      pattern: '--yolo'
+      paths: ['pkg/**/*.py']
+      severity: critical
+""",
+        encoding="utf-8",
+    )
+    db = tmp_path / "audit.db"
+
+    # 1. Seed audit.db via scan and ignore the false-positive no-yolo-flag (count=1)
+    assert main(["scan", "--profile", str(profile), "--arch-only", "--db", str(db), "--json"]) == 0
+    capsys.readouterr()
+    assert main(["pending", "--profile", str(profile), "--db", str(db), "--json"]) == 0
+    finding = json.loads(capsys.readouterr().out)["findings"][0]
+    assert (
+        main(
+            [
+                "triage",
+                "--id",
+                finding["id"],
+                "--snapshot",
+                finding["snapshot_hash"],
+                "--action",
+                "ignore",
+                "--reason",
+                "docstring mention only",
+                "--db",
+                str(db),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    # 2. Modify pkg/mod.py without adding another --yolo hit (<20% LOC growth) -> stays hidden
+    (repo / "pkg" / "mod.py").write_text(
+        f'DOC = "without --yolo"\n{base_lines}\nX = 1\n',
+        encoding="utf-8",
+    )
+    assert (
+        main(
+            [
+                "review",
+                "--repo",
+                str(repo),
+                "--base",
+                "HEAD",
+                "--profiles-dir",
+                str(profiles_dir),
+                "--db",
+                str(db),
+                "--arch-only",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    out_hidden = json.loads(capsys.readouterr().out)
+    assert out_hidden["blocking_count"] == 0
+    assert out_hidden["ignored_hidden_count"] == 1
+
+    # 3. Add a second --yolo occurrence (count 1 -> 2) -> resurfaces as blocking with reopen_reason
+    (repo / "pkg" / "mod.py").write_text(
+        f'DOC = "without --yolo"\n{base_lines}\nCMD = "hermes chat --yolo"\n',
+        encoding="utf-8",
+    )
+    assert (
+        main(
+            [
+                "review",
+                "--repo",
+                str(repo),
+                "--base",
+                "HEAD",
+                "--profiles-dir",
+                str(profiles_dir),
+                "--db",
+                str(db),
+                "--arch-only",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    out_reopened = json.loads(capsys.readouterr().out)
+    assert out_reopened["blocking_count"] == 1
+    assert out_reopened["ignored_hidden_count"] == 0
+    assert out_reopened["blocking_findings"][0]["rule_id"] == "no-yolo-flag"
+    assert "count increased from 1 to 2" in out_reopened["blocking_findings"][0]["reopen_reason"]
+
+
+def test_profile_resolution_prefers_xdg_config_and_skips_examples(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from waltz_smell_audit.profile import match_profile_for_repo, resolve_profile_path
+
+    repo = tmp_path / "target_repo"
+    repo.mkdir()
+
+    xdg_config = tmp_path / "xdg"
+    user_profiles = xdg_config / "waltz-smell-audit" / "profiles"
+    user_profiles.mkdir(parents=True)
+
+    fallback_profiles = tmp_path / "repo_profiles"
+    fallback_profiles.mkdir()
+
+    # Example profile in fallback dir must be ignored by auto-match
+    (fallback_profiles / "demo.example.yaml").write_text(
+        f"name: demo-example\nrepo_path: {repo}\n",
+        encoding="utf-8",
+    )
+    (fallback_profiles / "demo.yaml").write_text(
+        f"name: demo-fallback\nrepo_path: {tmp_path / 'other'}\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.delenv("WALTZ_SMELL_AUDIT_PROFILES_DIR", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_config))
+    monkeypatch.setattr("waltz_smell_audit.profile.DEFAULT_PROFILES_DIR", fallback_profiles)
+
+    # Without a non-example match, auto-match returns None
+    assert match_profile_for_repo(repo) is None
+
+    # User profile in XDG config wins over fallback for same name and matches repo
+    user_demo = user_profiles / "demo.yaml"
+    user_demo.write_text(
+        f"name: demo-user\nrepo_path: {repo}\n",
+        encoding="utf-8",
+    )
+    assert resolve_profile_path("demo") == user_demo.resolve()
+    matched = match_profile_for_repo(repo)
+    assert matched is not None
+    assert matched.name == "demo-user"
+
+    # WALTZ_SMELL_AUDIT_PROFILES_DIR takes highest precedence
+    env_profiles = tmp_path / "env_profiles"
+    env_profiles.mkdir()
+    env_demo = env_profiles / "demo.yaml"
+    env_demo.write_text(
+        f"name: demo-env\nrepo_path: {repo}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("WALTZ_SMELL_AUDIT_PROFILES_DIR", str(env_profiles))
+    assert resolve_profile_path("demo") == env_demo.resolve()
