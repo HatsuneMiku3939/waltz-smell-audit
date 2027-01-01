@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +11,11 @@ import yaml
 
 DEFAULT_PROFILES_DIR = Path(__file__).resolve().parents[2] / "profiles"
 PROFILES_DIR_ENV = "WALTZ_SMELL_AUDIT_PROFILES_DIR"
+DEFAULT_SMELLS_SKILL_DIR = (
+    Path.home() / ".local" / "share" / "waltz-smell-audit" / "vendor" / "code-smells-skill"
+)
+VALID_SKILL_MODES = ("merged", "parallel")
+VALID_SKILL_LOADERS = ("code_smells_v1", "generic_skill")
 
 
 def get_user_profiles_dir() -> Path:
@@ -89,6 +94,26 @@ class CoverageConfig:
 
 
 @dataclass(frozen=True)
+class ReviewSkillPack:
+    id: str
+    path: Path
+    loader: str = "generic_skill"
+    paths: tuple[str, ...] = ("**/*",)
+    mode: str = "merged"
+    max_chars: int = 6000
+    model: str | None = None
+    always_categories: tuple[str, ...] = ()
+    conditional_categories: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ReviewSkillsConfig:
+    max_parallel_workers: int = 2
+    batch_max_tokens: int = 35000
+    packs: tuple[ReviewSkillPack, ...] = ()
+
+
+@dataclass(frozen=True)
 class DeteriorationPolicy:
     metric_growth_ratio: float = 0.20
     file_loc_growth_ratio: float = 0.20
@@ -121,6 +146,7 @@ class RepoProfile:
     typescript_roots: tuple[str, ...] = ()
     nextjs: NextJsBoundaryConfig | None = None
     coverage: CoverageConfig | None = None
+    review_skills: ReviewSkillsConfig | None = None
 
     def effective_coverage_config(self) -> CoverageConfig | None:
         """Return explicit coverage config or synthesize pytest_json from legacy pytest_cmd."""
@@ -133,6 +159,41 @@ class RepoProfile:
                 min_module_line_coverage=self.min_module_line_coverage,
             )
         return None
+
+    def effective_review_skills(self, skill_dir_override: Path | None = None) -> ReviewSkillsConfig:
+        """Return explicit review_skills config or synthesize legacy code_smells_v1 pack."""
+        if self.review_skills is not None:
+            if skill_dir_override is None:
+                return self.review_skills
+            override_path = skill_dir_override.expanduser()
+            updated_packs = tuple(
+                replace(pack, path=override_path) if pack.loader == "code_smells_v1" else pack
+                for pack in self.review_skills.packs
+            )
+            return replace(self.review_skills, packs=updated_packs)
+
+        batch_max_tokens = int(self.code_smells.get("batch_max_tokens", 35000))
+        always_categories = tuple(
+            str(cat) for cat in (self.code_smells.get("always_categories") or [])
+        )
+        cond_raw = self.code_smells.get("conditional_categories") or {}
+        conditional_categories = {
+            str(cat): tuple(str(pat) for pat in (pats or [])) for cat, pats in cond_raw.items()
+        }
+        legacy_pack = ReviewSkillPack(
+            id="code-smells",
+            path=(skill_dir_override or DEFAULT_SMELLS_SKILL_DIR).expanduser(),
+            loader="code_smells_v1",
+            paths=("**/*",),
+            mode="merged",
+            always_categories=always_categories,
+            conditional_categories=conditional_categories,
+        )
+        return ReviewSkillsConfig(
+            max_parallel_workers=2,
+            batch_max_tokens=batch_max_tokens,
+            packs=(legacy_pack,),
+        )
 
 
 def resolve_profile_path(profile_ref: str, profiles_dir: Path | None = None) -> Path:
@@ -248,6 +309,130 @@ def _parse_test_coverage(
     return mirror_rules, coverage
 
 
+def _require_int(value: Any, *, field_name: str, minimum: int, profile_path: Path) -> int:
+    """Validate that a profile field is an integer (not bool) meeting ``minimum``."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ProfileError(f"Invalid integer for '{field_name}' in {profile_path}: {value!r}")
+    if value < minimum:
+        raise ProfileError(
+            f"Field '{field_name}' in {profile_path} must be >= {minimum}, got {value}"
+        )
+    return value
+
+
+def _parse_review_skill_pack(item: Any, seen_ids: set[str], profile_path: Path) -> ReviewSkillPack:
+    """Parse and validate a single review_skills pack entry."""
+    if not isinstance(item, dict):
+        raise ProfileError(f"Invalid review_skills pack entry in {profile_path}")
+
+    pack_id = str(item.get("id") or "").strip()
+    if not pack_id:
+        raise ProfileError(f"review_skills pack missing non-empty 'id' in {profile_path}")
+    if pack_id in seen_ids:
+        raise ProfileError(f"Duplicate review_skills pack id {pack_id!r} in {profile_path}")
+    seen_ids.add(pack_id)
+
+    loader = str(item.get("loader") or "generic_skill").strip()
+    if loader not in VALID_SKILL_LOADERS:
+        raise ProfileError(
+            f"Invalid loader {loader!r} for review_skills pack {pack_id!r} in {profile_path}"
+        )
+
+    mode = str(item.get("mode") or "merged").strip()
+    if mode not in VALID_SKILL_MODES:
+        raise ProfileError(
+            f"Invalid mode {mode!r} for review_skills pack {pack_id!r} in {profile_path}"
+        )
+
+    max_chars = _require_int(
+        item.get("max_chars", 6000),
+        field_name=f"review_skills.packs[{pack_id}].max_chars",
+        minimum=500,
+        profile_path=profile_path,
+    )
+
+    path_raw = item.get("path")
+    if path_raw is None or not str(path_raw).strip():
+        if loader == "code_smells_v1":
+            pack_path = DEFAULT_SMELLS_SKILL_DIR
+        else:
+            raise ProfileError(
+                f"Missing required 'path' for review_skills pack {pack_id!r} in {profile_path}"
+            )
+    else:
+        pack_path = Path(str(path_raw)).expanduser()
+
+    paths_raw = item.get("paths")
+    if paths_raw is not None and not isinstance(paths_raw, list):
+        raise ProfileError(
+            f"Invalid 'paths' list for review_skills pack {pack_id!r} in {profile_path}"
+        )
+    paths = tuple(str(p) for p in paths_raw) if paths_raw else ("**/*",)
+
+    model_raw = item.get("model")
+    model = str(model_raw).strip() if model_raw is not None and str(model_raw).strip() else None
+
+    always_raw = item.get("always_categories")
+    if always_raw is not None and not isinstance(always_raw, list):
+        raise ProfileError(
+            f"Invalid 'always_categories' list for review_skills pack {pack_id!r} in {profile_path}"
+        )
+    always_categories = tuple(str(x) for x in (always_raw or []))
+    cond_raw = item.get("conditional_categories") or {}
+    if not isinstance(cond_raw, dict):
+        raise ProfileError(
+            f"Invalid conditional_categories for review_skills pack {pack_id!r} in {profile_path}"
+        )
+    conditional_categories = {str(k): tuple(str(p) for p in (v or [])) for k, v in cond_raw.items()}
+
+    return ReviewSkillPack(
+        id=pack_id,
+        path=pack_path,
+        loader=loader,
+        paths=paths,
+        mode=mode,
+        max_chars=max_chars,
+        model=model,
+        always_categories=always_categories,
+        conditional_categories=conditional_categories,
+    )
+
+
+def _parse_review_skills(raw_cfg: Any, profile_path: Path) -> ReviewSkillsConfig | None:
+    """Parse and validate optional top-level ``review_skills`` configuration."""
+    if raw_cfg is None:
+        return None
+    if not isinstance(raw_cfg, dict):
+        raise ProfileError(f"Invalid 'review_skills' section in {profile_path}")
+
+    max_parallel_workers = _require_int(
+        raw_cfg.get("max_parallel_workers", 2),
+        field_name="review_skills.max_parallel_workers",
+        minimum=1,
+        profile_path=profile_path,
+    )
+    batch_max_tokens = _require_int(
+        raw_cfg.get("batch_max_tokens", 35000),
+        field_name="review_skills.batch_max_tokens",
+        minimum=1,
+        profile_path=profile_path,
+    )
+
+    packs_raw = raw_cfg.get("packs")
+    if packs_raw is None:
+        packs_raw = []
+    if not isinstance(packs_raw, list):
+        raise ProfileError(f"Invalid 'review_skills.packs' list in {profile_path}")
+
+    seen_ids: set[str] = set()
+    packs = tuple(_parse_review_skill_pack(item, seen_ids, profile_path) for item in packs_raw)
+    return ReviewSkillsConfig(
+        max_parallel_workers=max_parallel_workers,
+        batch_max_tokens=batch_max_tokens,
+        packs=packs,
+    )
+
+
 def load_profile(profile_ref: str, profiles_dir: Path | None = None) -> RepoProfile:
     """Load and validate a repository audit profile YAML."""
     path = resolve_profile_path(profile_ref, profiles_dir=profiles_dir)
@@ -316,6 +501,7 @@ def load_profile(profile_ref: str, profiles_dir: Path | None = None) -> RepoProf
 
     test_raw = raw.get("test_coverage") or {}
     mirror_rules, coverage = _parse_test_coverage(test_raw)
+    review_skills = _parse_review_skills(raw.get("review_skills"), path)
 
     return RepoProfile(
         name=name,
@@ -344,4 +530,5 @@ def load_profile(profile_ref: str, profiles_dir: Path | None = None) -> RepoProf
         typescript_roots=typescript_roots,
         nextjs=nextjs,
         coverage=coverage,
+        review_skills=review_skills,
     )
