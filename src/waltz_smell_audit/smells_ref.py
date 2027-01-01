@@ -2,22 +2,13 @@
 
 from __future__ import annotations
 
-import fnmatch
 from pathlib import Path
 from typing import Any
 
+from waltz_smell_audit.glob_utils import matches_any_glob
 from waltz_smell_audit.store import DEFAULT_DATA_DIR
 
 DEFAULT_SMELLS_SKILL_DIR = DEFAULT_DATA_DIR / "vendor" / "code-smells-skill"
-
-
-def _matches_any(rel_path: str, patterns: list[str]) -> bool:
-    for pat in patterns:
-        if fnmatch.fnmatch(rel_path, pat):
-            return True
-        if pat.endswith("/**") and (rel_path.startswith(pat[:-3] + "/") or rel_path == pat[:-3]):
-            return True
-    return False
 
 
 def extract_compact_index(skill_dir: Path | None = None) -> str:
@@ -52,7 +43,7 @@ def select_conditional_categories(
     conditional = code_smells_cfg.get("conditional_categories") or {}
     for category, patterns in conditional.items():
         pat_list = [str(p) for p in (patterns or [])]
-        if any(_matches_any(fp, pat_list) for fp in batch_files):
+        if any(matches_any_glob(fp, pat_list) for fp in batch_files):
             selected.append(str(category))
     return sorted(set(selected))
 

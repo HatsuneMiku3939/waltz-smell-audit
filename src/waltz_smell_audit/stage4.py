@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import ast
 import hashlib
-import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from waltz_smell_audit.languages import ANALYZER_REGISTRY, bound_lines, get_analyzer_for_path
 from waltz_smell_audit.profile import RepoProfile
 from waltz_smell_audit.store import DEFAULT_DATA_DIR
 from waltz_smell_audit.worker import WorkerResult, run_agy_worker
@@ -103,54 +102,6 @@ class PlanResult:
     usage: dict[str, int]
 
 
-def _bound_lines(lines: list[str], *, max_lines: int = _MAX_SNIPPET_LINES) -> str:
-    if len(lines) <= max_lines:
-        return "\n".join(lines)
-    head = int(max_lines * 0.75)
-    tail = max_lines - head
-    omitted = len(lines) - head - tail
-    return "\n".join(lines[:head] + [f"... ({omitted} lines omitted) ..."] + lines[-tail:])
-
-
-def _extract_python_outline(tree: ast.AST, src_lines: list[str]) -> str:
-    out: list[str] = []
-    for node in getattr(tree, "body", []):
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            out.append(src_lines[node.lineno - 1])
-        elif isinstance(node, ast.ClassDef):
-            out.append(f"L{node.lineno}: {src_lines[node.lineno - 1].strip()}")
-            for item in node.body:
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    out.append(f"  L{item.lineno}: {src_lines[item.lineno - 1].strip()}")
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            out.append(f"L{node.lineno}: {src_lines[node.lineno - 1].strip()}")
-    return _bound_lines(out, max_lines=_MAX_OUTLINE_LINES)
-
-
-def _find_python_symbol_node(tree: ast.AST, symbol_name: str) -> ast.AST | None:
-    if not symbol_name:
-        return None
-    parts = [p for p in symbol_name.split(".") if p]
-    if len(parts) >= 2:
-        cls_name, meth_name = parts[-2], parts[-1]
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef) and node.name == cls_name:
-                for item in node.body:
-                    if (
-                        isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
-                        and item.name == meth_name
-                    ):
-                        return item
-    leaf = parts[-1]
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-            and node.name == leaf
-        ):
-            return node
-    return None
-
-
 def _extract_source_snippet(repo_path: Path, file_path: str, symbol_name: str) -> str:
     target = (repo_path / file_path).resolve()
     try:
@@ -160,68 +111,37 @@ def _extract_source_snippet(repo_path: Path, file_path: str, symbol_name: str) -
     if not target.is_file():
         return ""
 
-    src = target.read_text(encoding="utf-8", errors="replace")
-    src_lines = src.splitlines()
+    analyzer = get_analyzer_for_path(target)
+    if analyzer is not None:
+        return analyzer.extract_symbol_snippet(target, symbol_name, max_lines=_MAX_SNIPPET_LINES)
 
-    if target.suffix == ".py":
-        try:
-            tree = ast.parse(src, filename=file_path)
-        except SyntaxError:
-            return _bound_lines(src_lines[:_MAX_OUTLINE_LINES], max_lines=_MAX_OUTLINE_LINES)
-        node = _find_python_symbol_node(tree, symbol_name)
-        if node is not None and getattr(node, "end_lineno", None) is not None:
-            start = max(1, node.lineno)
-            end = int(node.end_lineno)  # type: ignore[arg-type]
-            numbered = [f"L{ln}: {src_lines[ln - 1]}" for ln in range(start, end + 1)]
-            return _bound_lines(numbered, max_lines=_MAX_SNIPPET_LINES)
-        return _extract_python_outline(tree, src_lines)
-
-    # JS / MJS / TS lightweight symbol snippet or export outline
-    leaf = symbol_name.split(".")[-1] if symbol_name else ""
-    if leaf:
-        pat = re.compile(rf"\b(?:function\s+{re.escape(leaf)}|const\s+{re.escape(leaf)}\s*=)")
-        for idx, line in enumerate(src_lines):
-            if pat.search(line):
-                end = min(len(src_lines), idx + _MAX_SNIPPET_LINES)
-                numbered = [f"L{ln}: {src_lines[ln - 1]}" for ln in range(idx + 1, end + 1)]
-                return _bound_lines(numbered, max_lines=_MAX_SNIPPET_LINES)
-    outline = [
-        f"L{idx}: {line.strip()}"
-        for idx, line in enumerate(src_lines, start=1)
-        if line.strip().startswith(("import ", "export "))
-    ]
-    return _bound_lines(outline, max_lines=_MAX_OUTLINE_LINES)
+    src_lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    return bound_lines(src_lines[:_MAX_OUTLINE_LINES], max_lines=_MAX_OUTLINE_LINES)
 
 
 def _resolve_mirror_test_context(profile: RepoProfile, file_path: str) -> str:
     rel = Path(file_path)
     for rule in profile.test_mirror_rules:
-        src_root = Path(rule.source_root)
-        try:
-            sub = rel.relative_to(src_root)
-        except ValueError:
+        analyzer = ANALYZER_REGISTRY.get(rule.language)
+        if analyzer is None or rel.suffix not in analyzer.suffixes:
             continue
-        expected = Path(rule.test_root) / sub.parent / f"test_{rel.name}"
+        expected = analyzer.resolve_mirror_test(profile, rule, rel)
+        if expected is None:
+            continue
         full_test = profile.repo_path / expected
         if not full_test.is_file():
             return f"mirrored test missing (expected: {expected.as_posix()})"
-        test_names: list[str] = []
-        try:
-            tree = ast.parse(full_test.read_text(encoding="utf-8", errors="replace"))
-            for node in ast.walk(tree):
-                if isinstance(
-                    node, (ast.FunctionDef, ast.AsyncFunctionDef)
-                ) and node.name.startswith("test_"):
-                    test_names.append(node.name)
-        except SyntaxError:
-            pass
+        test_names = analyzer.list_test_names(full_test)
         preview = ", ".join(test_names[:_MAX_TEST_NAMES])
         suffix = (
             f" (+{len(test_names) - _MAX_TEST_NAMES} more)"
             if len(test_names) > _MAX_TEST_NAMES
             else ""
         )
-        return f"existing mirrored test: {expected.as_posix()} ({len(test_names)} tests: {preview}{suffix})"
+        return (
+            f"existing mirrored test: {expected.as_posix()} "
+            f"({len(test_names)} tests: {preview}{suffix})"
+        )
     return ""
 
 

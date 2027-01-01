@@ -22,7 +22,7 @@ from waltz_smell_audit.profile import (
     load_profile,
     match_profile_for_repo,
 )
-from waltz_smell_audit.stage0 import _module_name, run_stage0
+from waltz_smell_audit.stage0 import run_stage0
 from waltz_smell_audit.stage4 import generate_plan
 from waltz_smell_audit.stage12 import run_stage1_and_stage2, select_git_changed_files
 from waltz_smell_audit.store import (
@@ -312,28 +312,16 @@ _BLOCKING_ARCH_RULES = frozenset(
 
 
 def _filter_stage0_for_diff(
-    repo_path: Path, findings: list[RawFinding], changed_files: list[str]
+    findings: list[RawFinding], changed_files: list[str]
 ) -> list[RawFinding]:
-    """Keep only Stage 0 findings touching `changed_files` (including cycles involving them)."""
+    """Keep only Stage 0 findings touching ``changed_files`` (including multi-file findings)."""
     changed_set = set(changed_files)
     if not changed_set:
         return []
-    changed_modules = {
-        _module_name(repo_path, repo_path / fp) for fp in changed_set if fp.endswith(".py")
-    }
     kept: list[RawFinding] = []
     for f in findings:
-        if f.file_path in changed_set:
+        if f.file_path in changed_set or bool(set(f.details.get("files") or ()) & changed_set):
             kept.append(f)
-            continue
-        if f.rule_id == "runtime-cycle":
-            mods = set(f.details.get("modules") or ())
-            if mods & changed_modules:
-                kept.append(f)
-        elif f.rule_id == "frontend-cycle":
-            files = set(f.details.get("files") or ())
-            if files & changed_set:
-                kept.append(f)
     return kept
 
 
@@ -447,7 +435,7 @@ def _cmd_review(args: argparse.Namespace) -> int:
 
     s0 = run_stage0(effective_profile, with_cov=False)
     changed_files = select_git_changed_files(target_repo, args.base, s0.file_snapshots)
-    stage0_diff_findings = _filter_stage0_for_diff(target_repo, s0.findings, changed_files)
+    stage0_diff_findings = _filter_stage0_for_diff(s0.findings, changed_files)
 
     stage12_stats: dict[str, Any] = {"skipped": True}
     stage12_findings: list[RawFinding] = []

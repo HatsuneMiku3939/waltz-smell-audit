@@ -71,6 +71,21 @@ class TestMirrorRule:
     source_root: str
     test_root: str
     ignore_files: tuple[str, ...] = ()
+    language: str = "python"
+    test_pattern: str | None = None
+
+
+@dataclass(frozen=True)
+class NextJsBoundaryConfig:
+    server_only_patterns: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CoverageConfig:
+    runner: str = "pytest_json"
+    cmd: tuple[str, ...] = ()
+    min_module_line_coverage: float = 70.0
+    timeout_sec: int = 300
 
 
 @dataclass(frozen=True)
@@ -102,6 +117,22 @@ class RepoProfile:
     pytest_cmd: tuple[str, ...] = ()
     min_module_line_coverage: float = 70.0
     code_smells: dict[str, Any] = field(default_factory=dict)
+    go_roots: tuple[str, ...] = ()
+    typescript_roots: tuple[str, ...] = ()
+    nextjs: NextJsBoundaryConfig | None = None
+    coverage: CoverageConfig | None = None
+
+    def effective_coverage_config(self) -> CoverageConfig | None:
+        """Return explicit coverage config or synthesize pytest_json from legacy pytest_cmd."""
+        if self.coverage is not None:
+            return self.coverage
+        if self.pytest_cmd:
+            return CoverageConfig(
+                runner="pytest_json",
+                cmd=self.pytest_cmd,
+                min_module_line_coverage=self.min_module_line_coverage,
+            )
+        return None
 
 
 def resolve_profile_path(profile_ref: str, profiles_dir: Path | None = None) -> Path:
@@ -119,13 +150,13 @@ def resolve_profile_path(profile_ref: str, profiles_dir: Path | None = None) -> 
     raise ProfileError(f"Profile not found: {profile_ref} (searched {searched})")
 
 
-def _resolve_git_common_root(repo_path: Path) -> Path | None:
-    """Return the main repository root for a git checkout or linked worktree."""
+def _resolve_git_identity(repo_path: Path) -> tuple[Path, str] | None:
+    """Return ``(resolved_git_common_dir, show_prefix)`` for a git checkout or linked worktree."""
     import subprocess
 
     try:
         proc = subprocess.run(
-            ["git", "rev-parse", "--git-common-dir"],
+            ["git", "rev-parse", "--git-common-dir", "--show-prefix"],
             cwd=repo_path,
             capture_output=True,
             text=True,
@@ -133,29 +164,31 @@ def _resolve_git_common_root(repo_path: Path) -> Path | None:
         )
     except OSError:
         return None
-    if proc.returncode != 0 or not proc.stdout.strip():
+    if proc.returncode != 0:
         return None
-    common_dir = Path(proc.stdout.strip())
+    # Parse lines without pre-stripping so empty trailing show-prefix line is preserved.
+    lines = proc.stdout.splitlines()
+    if not lines or not lines[0].strip():
+        return None
+    common_dir_raw = lines[0].strip()
+    prefix = lines[1] if len(lines) > 1 else ""
+    common_dir = Path(common_dir_raw)
     if not common_dir.is_absolute():
         common_dir = (repo_path / common_dir).resolve()
     else:
         common_dir = common_dir.resolve()
-    if common_dir.name == ".git":
-        return common_dir.parent.resolve()
-    return None
+    return (common_dir, prefix)
 
 
 def match_profile_for_repo(repo_path: Path, profiles_dir: Path | None = None) -> RepoProfile | None:
-    """Find the first registered profile whose repo_path matches `repo_path` or its main worktree root."""
+    """Find the first registered profile matching ``repo_path`` directly or via git worktree identity."""
     resolved_target = repo_path.expanduser().resolve()
-    candidates = {resolved_target}
-    common_root = _resolve_git_common_root(resolved_target)
-    if common_root is not None:
-        candidates.add(common_root)
+    target_git_id = _resolve_git_identity(resolved_target)
 
     for base in _profile_search_dirs(profiles_dir):
         if not base.is_dir():
             continue
+        git_match: RepoProfile | None = None
         for path in sorted(base.iterdir()):
             if (
                 path.suffix not in (".yaml", ".yml")
@@ -167,9 +200,52 @@ def match_profile_for_repo(repo_path: Path, profiles_dir: Path | None = None) ->
                 profile = load_profile(str(path), profiles_dir=base)
             except ProfileError:
                 continue
-            if profile.repo_path.resolve() in candidates:
+            profile_repo = profile.repo_path.resolve()
+            if profile_repo == resolved_target:
                 return profile
+            if target_git_id is not None and git_match is None:
+                profile_git_id = _resolve_git_identity(profile_repo)
+                if profile_git_id is not None and profile_git_id == target_git_id:
+                    git_match = profile
+        if git_match is not None:
+            return git_match
     return None
+
+
+def _parse_test_coverage(
+    test_raw: dict[str, Any],
+) -> tuple[tuple[TestMirrorRule, ...], CoverageConfig | None]:
+    """Parse test mirror rules and optional explicit coverage runner configuration."""
+    mirror_rules = tuple(
+        TestMirrorRule(
+            source_root=str(item["source_root"]),
+            test_root=str(item["test_root"]),
+            ignore_files=tuple(str(x) for x in (item.get("ignore_files") or [])),
+            language=str(item.get("language") or "python"),
+            test_pattern=(
+                str(item["test_pattern"]) if item.get("test_pattern") is not None else None
+            ),
+        )
+        for item in (test_raw.get("mirror_rules") or [])
+    )
+
+    cov_raw = test_raw.get("coverage")
+    coverage = (
+        CoverageConfig(
+            runner=str(cov_raw.get("runner") or "pytest_json"),
+            cmd=tuple(str(x) for x in (cov_raw.get("cmd") or [])),
+            min_module_line_coverage=float(
+                cov_raw.get(
+                    "min_module_line_coverage",
+                    test_raw.get("min_module_line_coverage", 70.0),
+                )
+            ),
+            timeout_sec=int(cov_raw.get("timeout_sec", 300)),
+        )
+        if isinstance(cov_raw, dict)
+        else None
+    )
+    return mirror_rules, coverage
 
 
 def load_profile(profile_ref: str, profiles_dir: Path | None = None) -> RepoProfile:
@@ -188,6 +264,8 @@ def load_profile(profile_ref: str, profiles_dir: Path | None = None) -> RepoProf
     scan_roots = raw.get("scan_roots") or {}
     python_roots = tuple(str(x) for x in (scan_roots.get("python") or []))
     javascript_roots = tuple(str(x) for x in (scan_roots.get("javascript") or []))
+    go_roots = tuple(str(x) for x in (scan_roots.get("go") or []))
+    typescript_roots = tuple(str(x) for x in (scan_roots.get("typescript") or []))
 
     det_raw = raw.get("deterioration") or {}
     deterioration = DeteriorationPolicy(
@@ -212,6 +290,17 @@ def load_profile(profile_ref: str, profiles_dir: Path | None = None) -> RepoProf
         for k, v in (arch_raw.get("forbidden_external_imports") or {}).items()
     }
 
+    nextjs_raw = arch_raw.get("nextjs")
+    nextjs = (
+        NextJsBoundaryConfig(
+            server_only_patterns=tuple(
+                str(p) for p in (nextjs_raw.get("server_only_patterns") or [])
+            )
+        )
+        if isinstance(nextjs_raw, dict)
+        else None
+    )
+
     thresholds = arch_raw.get("thresholds") or {}
     sec_raw = raw.get("security_boundaries") or {}
     sec_patterns = tuple(
@@ -219,21 +308,14 @@ def load_profile(profile_ref: str, profiles_dir: Path | None = None) -> RepoProf
             id=str(item["id"]),
             description=str(item.get("description") or item["id"]),
             pattern=str(item["pattern"]),
-            paths=tuple(str(p) for p in (item.get("paths") or ["**/*.py"])),
+            paths=tuple(str(p) for p in (item.get("paths") or ["**/*"])),
             severity=str(item.get("severity") or "major"),
         )
         for item in (sec_raw.get("forbidden_patterns") or [])
     )
 
     test_raw = raw.get("test_coverage") or {}
-    mirror_rules = tuple(
-        TestMirrorRule(
-            source_root=str(item["source_root"]),
-            test_root=str(item["test_root"]),
-            ignore_files=tuple(str(x) for x in (item.get("ignore_files") or [])),
-        )
-        for item in (test_raw.get("mirror_rules") or [])
-    )
+    mirror_rules, coverage = _parse_test_coverage(test_raw)
 
     return RepoProfile(
         name=name,
@@ -258,4 +340,8 @@ def load_profile(profile_ref: str, profiles_dir: Path | None = None) -> RepoProf
         pytest_cmd=tuple(str(x) for x in (test_raw.get("pytest_cmd") or [])),
         min_module_line_coverage=float(test_raw.get("min_module_line_coverage", 70.0)),
         code_smells=dict(raw.get("code_smells") or {}),
+        go_roots=go_roots,
+        typescript_roots=typescript_roots,
+        nextjs=nextjs,
+        coverage=coverage,
     )

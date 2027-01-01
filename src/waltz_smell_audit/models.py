@@ -42,6 +42,12 @@ SEVERITY_RANK: dict[str, int] = {
     "style": 3,
 }
 
+CONFIDENCE_RANK: dict[str, int] = {
+    "high": 0,
+    "medium": 1,
+    "low": 2,
+}
+
 
 def compute_fingerprint(stage: str, rule_id: str, file_path: str, symbol_name: str = "") -> str:
     """Compute a stable, line-number-independent fingerprint for deduplication."""
