@@ -17,7 +17,7 @@ A user can verify the outcome end-to-end by running `waltz-smell-audit scan --pr
 - [x] (2027-01-01 16:33Z) Milestone 1: Internal adapter refactor (`LanguageAnalyzer`, split File/Unit `LanguageIR`, `evaluate_architecture`, `CoverageRunner`, unified glob helper), Python `src/`-layout module resolution fix, `cli.py` decoupling from `stage0._module_name`, and bare-repo linked worktree auto-matching.
 - [x] (2027-01-01 16:43Z) Milestone 2: Pluggable `review_skills` (`SkillLoader` strategies `code_smells_v1` and `generic_skill`), path-filtered `merged` and all-or-nothing bounded `parallel` Stage 1 execution, `cli.py` `--full` `scanned_files` fix, and `(file_path, symbol_name)` Stage 2 pre-chunk sorting with cross-skill deduplication.
 - [x] (2027-01-01 16:54Z) Milestone 3: Go language support (`tree-sitter-go` analyzer, `go.mod` internal/external package resolution, `<ReceiverType>.<MethodName>` symbol identity, co-located `*_test.go` exclusion and mirror check, isolated `go_coverprofile` coverage runner, Stage 4 Go context extraction, and example Go profile).
-- [ ] Milestone 4: TypeScript and Next.js support (`tree-sitter-typescript` TS/TSX analyzer, JSONC `tsconfig.json` `extends`/`paths` and ESM/extensionless/index resolution, `import type` exclusion, barrel re-exports, transitive Next.js `'use client'` to server-only boundary check with `'use server'` exemption, isolated `js_coverage_summary` coverage runner, Stage 4 TS/TSX context extraction, example Next.js profile, and `OPERATOR.md` update).
+- [x] (2027-01-01 17:04Z) Milestone 4: TypeScript and Next.js support (`tree-sitter-typescript` TS/TSX analyzer, JSONC `tsconfig.json` `extends`/`paths` and ESM/extensionless/index resolution, `import type` exclusion, barrel re-exports, transitive Next.js `'use client'` to server-only boundary check with `'use server'` exemption, isolated `js_coverage_summary` coverage runner, Stage 4 TS/TSX context extraction, example Next.js profile, and `OPERATOR.md` update).
 
 ## Surprises & Discoveries
 
@@ -62,9 +62,20 @@ A user can verify the outcome end-to-end by running `waltz-smell-audit scan --pr
   Rationale: Next.js explicitly permits `'use client'` components to import `'use server'` Server Action modules; checking `details["files"]` for all Stage 0 findings ensures transitive `client-imports-server` leaks are caught in `review` even when a PR only edits an intermediate helper file.
   Date/Author: 2027-01-01 / Advisor review & coordinator.
 
+- Decision: Scope `languages/tsconfig.py` strictly to the 85–90% Next.js App Router sweet spot (JSONC comments/trailing commas, local `extends` chains, `baseUrl`/`paths`, extensionless/index/`.js`→`.ts` probing) and explicitly exclude `package.json` `exports`/`imports`, workspace symlinks, `tsconfig` `references`, and dynamic `import(expr)`.
+  Rationale: Avoids reimplementing the full TypeScript resolver spec in Python under KISS/YAGNI; unresolved bare specifiers degrade cleanly to `external_pkg`, and a future opt-in official TS resolver can swap in behind `tsconfig.py` if ever needed.
+  Date/Author: 2027-01-01 / User & coordinator.
+
 ## Outcomes & Retrospective
 
-Pending milestone execution. Update this section after each milestone PR is merged and verified.
+All four milestones (M1–M4) were implemented, independently verified (`ruff`, `pytest -rs`, self-dogfooding `waltz-smell-audit review`, and `hermes-waltz` fingerprint regression checks), and approved via independent code review with zero blocking issues and zero SQLite DDL migrations.
+
+- **M1 (PR #2):** Extracted `LanguageAnalyzer`, split File/Unit `LanguageIR`, `evaluate_architecture`, `CoverageRunner`, and `glob_utils`; fixed Python `src/`-layout module resolution and bare-repo linked worktree auto-matching; decoupled `cli.py` from `stage0._module_name`.
+- **M2 (PR #3):** Added pluggable `review_skills` (`code_smells_v1`, `generic_skill` with deterministic heading slugs and symlink confinement), `merged` and fail-fast bounded `parallel` Stage 1 execution, `--full` `scanned_files` safety, and Stage 2 cross-skill deduplication.
+- **M3 (PR #4):** Added `tree-sitter-go` `GoAnalyzer`, `go.mod` resolution, `<ReceiverType>.<MethodName>` identity, isolated `GoCoverprofileRunner`, and `profiles/go-service.example.yaml` with zero edits to core pipeline files (`stage0.py`, `evaluator.py`, `stage4.py`, `cli.py`).
+- **M4 (PR #5):** Upgraded `TypeScriptAnalyzer` to `tree-sitter-typescript` (TS/TSX) with lean JSONC `tsconfig.py`, transitive Next.js `'use client'` → server-only boundary checking (exempting `'use server'`), isolated `JsCoverageSummaryRunner`, `profiles/nextjs-app.example.yaml`, and updated `OPERATOR.md`.
+
+Key lesson: Front-loading M1's `LanguageAnalyzer` and `CoverageRunner` Protocols plus advisor reviews on both `DESIGN.md` and the ExecPlan eliminated structural churn — M3 required zero changes to core pipeline modules, and self-dogfooding caught the Python `src/`-layout bug before M1 even started.
 
 ## Context and Orientation
 
@@ -252,6 +263,14 @@ Milestone 3 verification (`feat/m3-go-support`):
     .venv/bin/ruff format --check src tests   # 39 files already formatted
     .venv/bin/pytest -rs                      # 67 passed in 0.64s (0 skipped)
     # self-dogfood review --repo . --base master --arch-only: blocking_count=0, advisory_count=0, diff_findings=0
+
+Milestone 4 verification (`feat/m4-ts-nextjs`):
+
+    .venv/bin/ruff check src tests            # All checks passed!
+    .venv/bin/ruff format --check src tests   # 43 files already formatted
+    .venv/bin/pytest -rs                      # 81 passed in 0.69s (0 skipped)
+    # self-dogfood review --repo . --base master --arch-only: blocking_count=0, 0 new findings
+    # hermes-waltz --arch-only backward compat: all 12 v0.1 fingerprints match byte-for-byte, 0 syntax errors across 24 .mjs files
 
 Update this section with concise transcripts as each milestone completes.
 

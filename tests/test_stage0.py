@@ -7,6 +7,7 @@ from pathlib import Path
 from waltz_smell_audit.profile import (
     DeteriorationPolicy,
     LayerRule,
+    NextJsBoundaryConfig,
     RepoProfile,
     SecurityPatternRule,
     TestMirrorRule,
@@ -103,3 +104,129 @@ def test_stage0_detects_arch_security_and_test_smells(tmp_path: Path) -> None:
     assert "no-shell-true" in by_rule
     assert "god-frontend-component" in by_rule
     assert "missing-mirror-test" in by_rule
+
+
+def test_stage0_nextjs_transitive_client_server_boundaries_and_exemptions(tmp_path: Path) -> None:
+    (tmp_path / "app").mkdir(parents=True)
+    (tmp_path / "lib" / "db").mkdir(parents=True)
+    (tmp_path / "server").mkdir(parents=True)
+
+    (tmp_path / "tsconfig.json").write_text(
+        '{"compilerOptions": {"paths": {"@/*": ["./*"]}}}',
+        encoding="utf-8",
+    )
+
+    # Transitive leak: app/page.tsx ('use client') -> lib/helper.ts -> lib/db/client.ts
+    # Also imports server/actions.ts ('use server'), which MUST be exempt even though server/** is server-only
+    # Also has type-only import from lib/db/types.ts, which MUST NOT trigger a violation
+    (tmp_path / "app" / "page.tsx").write_text(
+        "'use client';\n"
+        "import { fetchUser } from '@/lib/helper';\n"
+        "import { submitForm } from '@/server/actions';\n"
+        "import type { DbRow } from '@/lib/db/types';\n"
+        "export const Page = () => {\n"
+        "  const row: DbRow | null = null;\n"
+        "  return <div>{fetchUser()}{submitForm()}{String(row)}</div>;\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "lib" / "helper.ts").write_text(
+        "export { queryUser as fetchUser } from './db/client';\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "lib" / "db" / "client.ts").write_text(
+        "export const queryUser = () => 'u1';\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "lib" / "db" / "types.ts").write_text(
+        "export interface DbRow { id: string; }\n",
+        encoding="utf-8",
+    )
+    # Server Action under server/** importing both lib/db/client.ts and 'server-only' -> exempt from client traversal
+    (tmp_path / "server" / "actions.ts").write_text(
+        "'use server';\n"
+        "import 'server-only';\n"
+        "import { queryUser } from '@/lib/db/client';\n"
+        "export async function submitForm() { return queryUser(); }\n",
+        encoding="utf-8",
+    )
+
+    profile = RepoProfile(
+        name="nextjs-boundary-demo",
+        repo_path=tmp_path,
+        languages=("typescript",),
+        python_roots=(),
+        javascript_roots=(),
+        exclude_paths=(),
+        models={},
+        deterioration=DeteriorationPolicy(),
+        layers=(),
+        forbidden_external_imports={},
+        forbid_runtime_cycles=True,
+        max_file_loc=800,
+        max_function_loc=120,
+        max_frontend_component_loc=800,
+        warn_cross_module_private_imports=False,
+        security_patterns=(),
+        test_mirror_rules=(),
+        typescript_roots=("app", "lib", "server"),
+        nextjs=NextJsBoundaryConfig(
+            server_only_patterns=("lib/db/**", "server/**", "next/headers")
+        ),
+    )
+
+    res = run_stage0(profile)
+    boundary = [f for f in res.findings if f.rule_id == "client-imports-server"]
+    assert len(boundary) == 1
+    hit = boundary[0]
+    assert hit.severity == "critical"
+    assert hit.file_path == "app/page.tsx"
+    assert hit.symbol_name == "lib/db/client.ts"
+    assert hit.details["chain"] == ["app/page.tsx", "lib/helper.ts", "lib/db/client.ts"]
+    assert hit.details["files"] == ["app/page.tsx", "lib/db/client.ts", "lib/helper.ts"]
+
+
+def test_stage0_nextjs_server_only_package_enforced_without_patterns(tmp_path: Path) -> None:
+    (tmp_path / "app").mkdir(parents=True)
+    (tmp_path / "lib").mkdir(parents=True)
+
+    (tmp_path / "app" / "client.tsx").write_text(
+        '"use client";\n'
+        "import { secret } from '../lib/secret';\n"
+        "export const Client = () => <span>{secret}</span>;\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "lib" / "secret.ts").write_text(
+        "import 'server-only';\nexport const secret = 'top-secret';\n",
+        encoding="utf-8",
+    )
+
+    profile = RepoProfile(
+        name="nextjs-server-only-pkg",
+        repo_path=tmp_path,
+        languages=("typescript",),
+        python_roots=(),
+        javascript_roots=(),
+        exclude_paths=(),
+        models={},
+        deterioration=DeteriorationPolicy(),
+        layers=(),
+        forbidden_external_imports={},
+        forbid_runtime_cycles=True,
+        max_file_loc=800,
+        max_function_loc=120,
+        max_frontend_component_loc=800,
+        warn_cross_module_private_imports=False,
+        security_patterns=(),
+        test_mirror_rules=(),
+        typescript_roots=("app", "lib"),
+        nextjs=None,
+    )
+
+    res = run_stage0(profile)
+    boundary = [f for f in res.findings if f.rule_id == "client-imports-server"]
+    assert len(boundary) == 1
+    assert boundary[0].file_path == "app/client.tsx"
+    assert boundary[0].symbol_name == "server-only"
+    assert boundary[0].details["chain"] == ["app/client.tsx", "lib/secret.ts", "server-only"]
+    assert boundary[0].details["files"] == ["app/client.tsx", "lib/secret.ts"]

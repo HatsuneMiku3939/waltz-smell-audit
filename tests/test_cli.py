@@ -608,3 +608,83 @@ def test_cli_scan_worker_error_exits_1_without_mutating_code_smell_findings(
     assert main(["pending", "--profile", str(profile), "--db", str(db), "--json"]) == 0
     pending = json.loads(capsys.readouterr().out)
     assert [f["rule_id"] for f in pending["findings"]] == ["existing-smell"]
+
+
+def test_cli_review_surfaces_transitive_client_imports_server_when_helper_changes(
+    tmp_path: Path, capsys
+) -> None:
+    import subprocess
+
+    repo = tmp_path / "next_repo"
+    (repo / "app").mkdir(parents=True)
+    (repo / "lib" / "db").mkdir(parents=True)
+    (repo / "tsconfig.json").write_text(
+        '{"compilerOptions": {"paths": {"@/*": ["./*"]}}}',
+        encoding="utf-8",
+    )
+    (repo / "app" / "page.tsx").write_text(
+        "'use client';\n"
+        "import { getLabel } from '@/lib/helper';\n"
+        "export const Page = () => <div>{getLabel()}</div>;\n",
+        encoding="utf-8",
+    )
+    (repo / "lib" / "helper.ts").write_text(
+        "export const getLabel = () => 'safe';\n",
+        encoding="utf-8",
+    )
+    (repo / "lib" / "db" / "pool.ts").write_text(
+        "export const queryLabel = () => 'from-db';\n",
+        encoding="utf-8",
+    )
+
+    _init_git_repo(repo)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    # Modify ONLY intermediate helper.ts to introduce transitive leak from app/page.tsx -> lib/db/pool.ts
+    (repo / "lib" / "helper.ts").write_text(
+        "import { queryLabel } from '@/lib/db/pool';\n"
+        "export const getLabel = () => queryLabel();\n",
+        encoding="utf-8",
+    )
+
+    profiles_dir = tmp_path / "profiles"
+    profiles_dir.mkdir()
+    (profiles_dir / "next.yaml").write_text(
+        f"""
+name: next-demo
+repo_path: {repo}
+languages: [typescript]
+scan_roots:
+  typescript: [app, lib]
+architecture:
+  nextjs:
+    server_only_patterns:
+      - lib/db/**
+""",
+        encoding="utf-8",
+    )
+
+    code = main(
+        [
+            "review",
+            "--repo",
+            str(repo),
+            "--base",
+            "master",
+            "--profiles-dir",
+            str(profiles_dir),
+            "--arch-only",
+            "--json",
+        ]
+    )
+    assert code == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "ok"
+    assert out["changed_files"] == ["lib/helper.ts"]
+    assert out["blocking_count"] == 1
+    hit = out["blocking_findings"][0]
+    assert hit["rule_id"] == "client-imports-server"
+    assert hit["severity"] == "critical"
+    assert hit["file_path"] == "app/page.tsx"
+    assert hit["symbol_name"] == "lib/db/pool.ts"
