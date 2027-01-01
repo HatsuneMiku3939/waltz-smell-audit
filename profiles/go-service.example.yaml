@@ -1,0 +1,122 @@
+# Example repository audit profile for a Go service
+# Copy to ~/.config/waltz-smell-audit/profiles/go-service.yaml and set repo_path.
+name: go-service
+repo_path: ~/path/to/go-service
+
+languages:
+  - go
+
+scan_roots:
+  go:
+    - cmd
+    - internal
+
+# Note: co-located *_test.go, *.pb.go, and *_gen.go files are automatically skipped
+# from production architecture graphs and mirror-test source enumeration.
+exclude_paths:
+  - vendor/**
+  - bin/**
+  - dist/**
+
+# Stage-specific agy model overrides (validated against `agy models`)
+models:
+  stage1_scan: gemini-4-hydrogen-low
+  stage2_verify: gemini-4-neon-medium
+  stage4_plan: gemini-4-neon-high
+
+deterioration:
+  # Reopen ignored quantitative findings if metric grows by >= 20%
+  metric_growth_ratio: 0.20
+  # Reopen ignored qualitative findings if target file LOC grows by >= 20%
+  file_loc_growth_ratio: 0.20
+  # Any increase in count-based violations (cycles, security hits) reopens immediately
+  reopen_on_any_count_increase: true
+
+architecture:
+  # Package-path layers ordered from outer entrypoints to inner domain core
+  layers:
+    cmd:
+      match: ["cmd", "cmd/**"]
+      allow: ["handler", "service", "store", "domain"]
+    handler:
+      match: ["internal/handler", "internal/handler/**"]
+      allow: ["service", "domain"]
+    service:
+      match: ["internal/service", "internal/service/**"]
+      allow: ["store", "domain"]
+    store:
+      match: ["internal/store", "internal/store/**"]
+      allow: ["domain"]
+    domain:
+      match: ["internal/domain", "internal/domain/**"]
+      allow: []
+
+  # Prevent outer transport, shell execution, and database drivers from leaking into domain logic
+  forbidden_external_imports:
+    domain:
+      - net/http
+      - os/exec
+      - database/sql
+    service:
+      - os/exec
+
+  forbid_runtime_cycles: true
+
+  thresholds:
+    max_file_loc: 800
+    max_function_loc: 120
+    warn_cross_module_private_imports: false
+
+security_boundaries:
+  # Declarative regex checks for high-risk Go security boundaries
+  forbidden_patterns:
+    - id: no-insecure-tls
+      description: Avoid disabling TLS certificate verification via InsecureSkipVerify
+      pattern: 'InsecureSkipVerify\s*:\s*true'
+      paths: ["cmd/**/*.go", "internal/**/*.go"]
+      severity: critical
+    - id: no-shell-exec
+      description: Avoid invoking shell interpreters through os/exec
+      pattern: 'exec\.Command\(\s*"(?:sh|bash)"'
+      paths: ["cmd/**/*.go", "internal/**/*.go"]
+      severity: critical
+    - id: no-unsafe-pointer
+      description: Review any direct use of unsafe.Pointer
+      pattern: '\bunsafe\.Pointer\b'
+      paths: ["internal/**/*.go"]
+      severity: major
+
+test_coverage:
+  # Co-located Go unit test mirror check: internal/<pkg>/<file>.go -> internal/<pkg>/<file>_test.go
+  mirror_rules:
+    - source_root: internal
+      test_root: internal
+      language: go
+      test_pattern: "{stem}_test.go"
+      ignore_files:
+        - "doc.go"
+  # Isolated dynamic coverage via `go test -coverprofile` inside a temporary directory
+  coverage:
+    runner: go_coverprofile
+    cmd: ["go", "test", "./..."]
+    min_module_line_coverage: 70.0
+    timeout_sec: 300
+
+review_skills:
+  max_parallel_workers: 2
+  batch_max_tokens: 35000
+  packs:
+    - id: code-smells
+      path: ~/.local/share/waltz-smell-audit/vendor/code-smells-skill
+      loader: code_smells_v1
+      paths: ["**/*"]
+      mode: merged
+      always_categories:
+        - naming
+        - structure
+        - error-handling
+        - data
+        - security
+      conditional_categories:
+        concurrency: ["internal/worker/**", "internal/service/**"]
+        sql: ["internal/store/**"]

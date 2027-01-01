@@ -9,14 +9,17 @@ from waltz_smell_audit.languages.base import ANALYZER_REGISTRY, bound_lines, get
 
 def test_analyzer_registry_and_path_lookup() -> None:
     assert "python" in ANALYZER_REGISTRY
+    assert "go" in ANALYZER_REGISTRY
     assert "typescript" in ANALYZER_REGISTRY
 
     py = get_analyzer_for_path(Path("src/app.py"))
+    go = get_analyzer_for_path(Path("internal/service.go"))
     ts = get_analyzer_for_path(Path("ui/View.tsx"))
     mjs = get_analyzer_for_path(Path("ui/BigView.mjs"))
     unknown = get_analyzer_for_path(Path("README.md"))
 
     assert py is not None and py.name == "python"
+    assert go is not None and go.name == "go"
     assert ts is not None and ts.name == "typescript"
     assert mjs is not None and mjs.name == "typescript"
     assert unknown is None

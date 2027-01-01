@@ -13,16 +13,19 @@ from waltz_smell_audit.languages.base import (
     bound_lines,
     get_analyzer_for_path,
 )
+from waltz_smell_audit.languages.go import GoAnalyzer
 from waltz_smell_audit.languages.python import PythonAnalyzer
 from waltz_smell_audit.languages.typescript import TypeScriptAnalyzer
 
 ANALYZER_REGISTRY["python"] = PythonAnalyzer()
+ANALYZER_REGISTRY["go"] = GoAnalyzer()
 ANALYZER_REGISTRY["typescript"] = TypeScriptAnalyzer()
 
 __all__ = [
     "ANALYZER_REGISTRY",
     "FileIR",
     "FunctionMetric",
+    "GoAnalyzer",
     "ImportRef",
     "LanguageAnalyzer",
     "LanguageIR",
