@@ -167,7 +167,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                         file_locs=file_locs,
                         policy=profile.deterioration,
                         resolve_missing=True,
-                        scanned_files=None if args.full else set(s12.scanned_files),
+                        scanned_files=set(s12.scanned_files),
                     )
 
                 store.upsert_file_snapshots(profile.name, run_id, s0.file_snapshots)

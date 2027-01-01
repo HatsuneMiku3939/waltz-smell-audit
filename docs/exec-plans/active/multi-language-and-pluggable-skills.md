@@ -15,7 +15,7 @@ A user can verify the outcome end-to-end by running `waltz-smell-audit scan --pr
 - [x] (2027-01-01 16:00Z) Updated `docs/DESIGN.md` with v0.2 multi-language Stage 0/4 architecture and pluggable `review_skills` design, then refined it after independent advisor review.
 - [x] (2027-01-01 16:15Z) Authored and advisor-reviewed self-contained ExecPlan at `docs/exec-plans/active/multi-language-and-pluggable-skills.md`.
 - [x] (2027-01-01 16:33Z) Milestone 1: Internal adapter refactor (`LanguageAnalyzer`, split File/Unit `LanguageIR`, `evaluate_architecture`, `CoverageRunner`, unified glob helper), Python `src/`-layout module resolution fix, `cli.py` decoupling from `stage0._module_name`, and bare-repo linked worktree auto-matching.
-- [ ] Milestone 2: Pluggable `review_skills` (`SkillLoader` strategies `code_smells_v1` and `generic_skill`), path-filtered `merged` and all-or-nothing bounded `parallel` Stage 1 execution, `cli.py` `--full` `scanned_files` fix, and `(file_path, symbol_name)` Stage 2 pre-chunk sorting with cross-skill deduplication.
+- [x] (2027-01-01 16:43Z) Milestone 2: Pluggable `review_skills` (`SkillLoader` strategies `code_smells_v1` and `generic_skill`), path-filtered `merged` and all-or-nothing bounded `parallel` Stage 1 execution, `cli.py` `--full` `scanned_files` fix, and `(file_path, symbol_name)` Stage 2 pre-chunk sorting with cross-skill deduplication.
 - [ ] Milestone 3: Go language support (`tree-sitter-go` analyzer, `go.mod` internal/external package resolution, `<ReceiverType>.<MethodName>` symbol identity, co-located `*_test.go` exclusion and mirror check, isolated `go_coverprofile` coverage runner, Stage 4 Go context extraction, and example Go profile).
 - [ ] Milestone 4: TypeScript and Next.js support (`tree-sitter-typescript` TS/TSX analyzer, JSONC `tsconfig.json` `extends`/`paths` and ESM/extensionless/index resolution, `import type` exclusion, barrel re-exports, transitive Next.js `'use client'` to server-only boundary check with `'use server'` exemption, isolated `js_coverage_summary` coverage runner, Stage 4 TS/TSX context extraction, example Next.js profile, and `OPERATOR.md` update).
 
@@ -237,6 +237,13 @@ Milestone 1 verification (`feat/m1-adapter-refactor`):
     .venv/bin/ruff format --check src tests   # 34 files already formatted
     .venv/bin/pytest -rs                      # 39 passed in 0.48s (0 skipped)
     # hermes-waltz --arch-only fingerprint diff vs master: old=12 new=12 only_old=[] only_new=[]
+    # self-dogfood review --repo . --base master --arch-only: auto-matched waltz-smell-audit, blocking_count=0
+
+Milestone 2 verification (`feat/m2-pluggable-skills`):
+
+    .venv/bin/ruff check src tests            # All checks passed!
+    .venv/bin/ruff format --check src tests   # 35 files already formatted
+    .venv/bin/pytest -rs                      # 58 passed in 0.60s (0 skipped)
     # self-dogfood review --repo . --base master --arch-only: auto-matched waltz-smell-audit, blocking_count=0
 
 Update this section with concise transcripts as each milestone completes.

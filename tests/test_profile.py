@@ -5,10 +5,16 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from waltz_smell_audit.profile import (
+    DEFAULT_SMELLS_SKILL_DIR,
     CoverageConfig,
     DeteriorationPolicy,
+    ProfileError,
     RepoProfile,
+    ReviewSkillPack,
+    ReviewSkillsConfig,
     load_profile,
     match_profile_for_repo,
 )
@@ -167,3 +173,142 @@ test_coverage:
         ),
     )
     assert explicit.effective_coverage_config() == explicit.coverage
+
+
+def test_review_skills_yaml_parsing_and_legacy_code_smells_fallback(tmp_path: Path) -> None:
+    custom_skill = tmp_path / "custom-skill"
+    custom_skill.mkdir()
+
+    # 1. Explicit review_skills config
+    explicit_yaml = tmp_path / "explicit.yaml"
+    explicit_yaml.write_text(
+        f"""
+name: multi-skill
+repo_path: {tmp_path}
+review_skills:
+  max_parallel_workers: 3
+  batch_max_tokens: 28000
+  packs:
+    - id: code-smells
+      loader: code_smells_v1
+      paths: ["**/*"]
+      mode: merged
+      always_categories: [naming, security]
+      conditional_categories:
+        sql: ["pkg/store/**"]
+    - id: nextjs-bp
+      path: {custom_skill}
+      loader: generic_skill
+      paths: ["app/**", "components/**"]
+      mode: parallel
+      max_chars: 4500
+      model: gemini-4-neon-medium
+""",
+        encoding="utf-8",
+    )
+
+    profile = load_profile(str(explicit_yaml))
+    assert profile.review_skills is not None
+    assert profile.review_skills.max_parallel_workers == 3
+    assert profile.review_skills.batch_max_tokens == 28000
+    assert len(profile.review_skills.packs) == 2
+
+    p0, p1 = profile.review_skills.packs
+    assert p0.id == "code-smells"
+    assert p0.path == DEFAULT_SMELLS_SKILL_DIR
+    assert p0.loader == "code_smells_v1"
+    assert p0.always_categories == ("naming", "security")
+    assert p0.conditional_categories == {"sql": ("pkg/store/**",)}
+    assert p1 == ReviewSkillPack(
+        id="nextjs-bp",
+        path=custom_skill,
+        loader="generic_skill",
+        paths=("app/**", "components/**"),
+        mode="parallel",
+        max_chars=4500,
+        model="gemini-4-neon-medium",
+    )
+
+    # skill_dir_override applies only to code_smells_v1 packs
+    override_dir = tmp_path / "override-smells"
+    overridden = profile.effective_review_skills(skill_dir_override=override_dir)
+    assert overridden.packs[0].path == override_dir
+    assert overridden.packs[1].path == custom_skill
+
+    # 2. Legacy code_smells fallback (YAML without review_skills)
+    legacy_yaml = tmp_path / "legacy.yaml"
+    legacy_yaml.write_text(
+        f"""
+name: legacy-repo
+repo_path: {tmp_path}
+code_smells:
+  always_categories: [naming, data]
+  conditional_categories:
+    concurrency: ["pkg/worker.py"]
+  batch_max_tokens: 22000
+""",
+        encoding="utf-8",
+    )
+    legacy_profile = load_profile(str(legacy_yaml))
+    assert legacy_profile.review_skills is None
+    eff = legacy_profile.effective_review_skills(skill_dir_override=override_dir)
+    assert eff == ReviewSkillsConfig(
+        max_parallel_workers=2,
+        batch_max_tokens=22000,
+        packs=(
+            ReviewSkillPack(
+                id="code-smells",
+                path=override_dir,
+                loader="code_smells_v1",
+                paths=("**/*",),
+                mode="merged",
+                always_categories=("naming", "data"),
+                conditional_categories={"concurrency": ("pkg/worker.py",)},
+            ),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("review_skills_yaml", "match"),
+    [
+        (
+            "max_parallel_workers: 0\n  packs: []",
+            "max_parallel_workers",
+        ),
+        (
+            "packs:\n    - id: ''\n      loader: code_smells_v1",
+            "non-empty 'id'",
+        ),
+        (
+            "packs:\n    - id: dup\n      loader: code_smells_v1\n    - id: dup\n      loader: code_smells_v1",
+            "Duplicate review_skills pack id",
+        ),
+        (
+            "packs:\n    - id: bad-mode\n      loader: code_smells_v1\n      mode: sequential",
+            "Invalid mode",
+        ),
+        (
+            "packs:\n    - id: bad-loader\n      loader: custom_v2",
+            "Invalid loader",
+        ),
+        (
+            "packs:\n    - id: tiny\n      loader: code_smells_v1\n      max_chars: 499",
+            "max_chars",
+        ),
+        (
+            "packs:\n    - id: missing-path\n      loader: generic_skill",
+            "Missing required 'path'",
+        ),
+    ],
+)
+def test_review_skills_validation_errors(
+    tmp_path: Path, review_skills_yaml: str, match: str
+) -> None:
+    yaml_path = tmp_path / "invalid.yaml"
+    yaml_path.write_text(
+        f"name: invalid\nrepo_path: {tmp_path}\nreview_skills:\n  {review_skills_yaml}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ProfileError, match=match):
+        load_profile(str(yaml_path))

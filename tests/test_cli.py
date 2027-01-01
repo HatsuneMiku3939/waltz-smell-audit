@@ -440,3 +440,171 @@ def test_profile_resolution_prefers_xdg_config_and_skips_examples(
     )
     monkeypatch.setenv("WALTZ_SMELL_AUDIT_PROFILES_DIR", str(env_profiles))
     assert resolve_profile_path("demo") == env_demo.resolve()
+
+
+def test_cli_scan_full_preserves_findings_on_skill_excluded_files(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    from waltz_smell_audit.models import RawFinding
+    from waltz_smell_audit.stage12 import Stage12Result
+
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    (repo / "legacy").mkdir(parents=True)
+    (repo / "app" / "view.py").write_text("def render():\n    return 1\n", encoding="utf-8")
+    (repo / "legacy" / "old.py").write_text("def legacy_fn():\n    return 2\n", encoding="utf-8")
+
+    skill_md = tmp_path / "app_skill.md"
+    skill_md.write_text("## Avoid Inline Logic\n- Keep views thin.\n", encoding="utf-8")
+
+    profile = tmp_path / "profile.yaml"
+    profile.write_text(
+        f"""
+name: partial-skill-repo
+repo_path: {repo}
+scan_roots:
+  python: [app, legacy]
+review_skills:
+  packs:
+    - id: app-only
+      path: {skill_md}
+      loader: generic_skill
+      paths: ["app/**"]
+      mode: merged
+""",
+        encoding="utf-8",
+    )
+    db = tmp_path / "audit.db"
+
+    # Seed open findings on BOTH app/view.py and legacy/old.py (e.g. from an earlier config)
+    from waltz_smell_audit.profile import DeteriorationPolicy
+    from waltz_smell_audit.store import AuditStore
+
+    store = AuditStore(db)
+    seed_run = store.start_run("partial-skill-repo", str(repo), "seed123", "full")
+    store.reconcile_findings(
+        repo_name="partial-skill-repo",
+        run_id=seed_run,
+        git_sha="seed123",
+        stages_scanned=("code_smell",),
+        raw_findings=[
+            RawFinding(
+                stage="code_smell",
+                rule_id="old-smell-app",
+                category="structure",
+                severity="major",
+                confidence="high",
+                file_path="app/view.py",
+                symbol_name="render",
+                summary="App finding to be resolved",
+                evidence_quote="return 1",
+                evidence_verified=True,
+            ),
+            RawFinding(
+                stage="code_smell",
+                rule_id="old-smell-legacy",
+                category="structure",
+                severity="major",
+                confidence="high",
+                file_path="legacy/old.py",
+                symbol_name="legacy_fn",
+                summary="Legacy finding excluded from current skill paths",
+                evidence_quote="return 2",
+                evidence_verified=True,
+            ),
+        ],
+        file_locs={"app/view.py": 2, "legacy/old.py": 2},
+        policy=DeteriorationPolicy(),
+        resolve_missing=True,
+        scanned_files={"app/view.py", "legacy/old.py"},
+    )
+    store.finish_run(seed_run, 0, {})
+
+    def _fake_stage12(prof, current_snapshots, prev_snapshots, **kwargs):
+        assert kwargs["full"] is True
+        # Only app/view.py matches review_skills paths: ["app/**"]
+        return Stage12Result(
+            findings=[],
+            scanned_files=["app/view.py"],
+            stats={"changed_files": 2, "batches": 1, "kept": 0},
+        )
+
+    monkeypatch.setattr("waltz_smell_audit.cli.run_stage1_and_stage2", _fake_stage12)
+
+    assert main(["scan", "--profile", str(profile), "--full", "--db", str(db), "--json"]) == 0
+    capsys.readouterr()
+
+    assert main(["pending", "--profile", str(profile), "--db", str(db), "--json"]) == 0
+    pending = json.loads(capsys.readouterr().out)
+    remaining_rules = {f["rule_id"] for f in pending["findings"]}
+    # app/view.py was scanned and clean -> resolved; legacy/old.py was excluded -> preserved open
+    assert "old-smell-app" not in remaining_rules
+    assert "old-smell-legacy" in remaining_rules
+
+    # Deleting legacy/old.py still auto-resolves its finding even when excluded by skill paths
+    (repo / "legacy" / "old.py").unlink()
+    assert main(["scan", "--profile", str(profile), "--full", "--db", str(db), "--json"]) == 0
+    capsys.readouterr()
+    assert main(["pending", "--profile", str(profile), "--db", str(db), "--json"]) == 0
+    pending_after_delete = json.loads(capsys.readouterr().out)
+    assert pending_after_delete["pending_count"] == 0
+
+
+def test_cli_scan_worker_error_exits_1_without_mutating_code_smell_findings(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    from waltz_smell_audit.models import RawFinding
+    from waltz_smell_audit.profile import DeteriorationPolicy
+    from waltz_smell_audit.store import AuditStore
+    from waltz_smell_audit.worker import WorkerError
+
+    repo = tmp_path / "repo"
+    (repo / "pkg").mkdir(parents=True)
+    (repo / "pkg" / "mod.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+
+    profile = tmp_path / "profile.yaml"
+    profile.write_text(
+        f"name: abort-repo\nrepo_path: {repo}\nscan_roots:\n  python: [pkg]\n",
+        encoding="utf-8",
+    )
+    db = tmp_path / "audit.db"
+
+    store = AuditStore(db)
+    seed_run = store.start_run("abort-repo", str(repo), "seed", "full")
+    store.reconcile_findings(
+        repo_name="abort-repo",
+        run_id=seed_run,
+        git_sha="seed",
+        stages_scanned=("code_smell",),
+        raw_findings=[
+            RawFinding(
+                stage="code_smell",
+                rule_id="existing-smell",
+                category="structure",
+                severity="major",
+                confidence="high",
+                file_path="pkg/mod.py",
+                symbol_name="f",
+                summary="Must remain open on Stage 1 abort",
+                evidence_quote="return 1",
+                evidence_verified=True,
+            )
+        ],
+        file_locs={"pkg/mod.py": 2},
+        policy=DeteriorationPolicy(),
+        resolve_missing=True,
+        scanned_files={"pkg/mod.py"},
+    )
+    store.finish_run(seed_run, 0, {})
+
+    def _boom(*args, **kwargs):
+        raise WorkerError("parallel worker failed")
+
+    monkeypatch.setattr("waltz_smell_audit.cli.run_stage1_and_stage2", _boom)
+
+    assert main(["scan", "--profile", str(profile), "--full", "--db", str(db), "--json"]) == 1
+    capsys.readouterr()
+
+    assert main(["pending", "--profile", str(profile), "--db", str(db), "--json"]) == 0
+    pending = json.loads(capsys.readouterr().out)
+    assert [f["rule_id"] for f in pending["findings"]] == ["existing-smell"]
