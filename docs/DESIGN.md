@@ -242,8 +242,8 @@ review_skills:
 3. **M2 — Stage 1 & Stage 2 (`agy` Workers):** `code-smells-skill` reference loader, incremental file-hash batching, mechanical evidence verifier, Stage 2 cross-check worker.
 4. **M3 — Stage 4 Planner + PR Review + Operator Docs:** `plan`, stateless `review`, `OPERATOR.md`, and `skill/SKILL.md`.
 
-### v0.2 Multi-Language & Pluggable Skills (Planned)
-Tracked in `docs/exec-plans/active/multi-language-and-pluggable-skills.md`:
+### v0.2 Multi-Language & Pluggable Skills (Completed)
+Tracked in `docs/exec-plans/completed/multi-language-and-pluggable-skills.md`:
 1. **M1 — Internal Adapter Refactor, `src/`-Layout Fix & Bare-Worktree Auto-Match:** Extract `LanguageAnalyzer` Protocol + split File/Unit `LanguageIR` + `ArchitectureEvaluator` + `CoverageRunner` + unified glob helper; migrate Python (with `src/`-layout import resolution) and existing JS scanning with zero fingerprint/behavioral regressions; eliminate `cli.py` private coupling to `stage0._module_name`; fix `match_profile_for_repo()` for bare-repo linked worktrees and monorepos.
 2. **M2 — Pluggable `review_skills` (`merged` & `parallel`):** Generalize `smells_ref.py` into `SkillLoader` strategies (`code_smells_v1`, `generic_skill` with deterministic heading slugs), add path-filtered `review_skills` config with legacy `code_smells:` fallback, implement all-or-nothing bounded parallel Stage 1 workers, and add `(file_path, symbol_name)` Stage 2 pre-chunk sorting + fingerprint deduplication.
 3. **M3 — Go Language Support:** Add `tree-sitter-go` analyzer, `go.mod` internal/external package resolution, `<ReceiverType>.<MethodName>` identity, co-located `*_test.go` exclusion & mirror check, isolated `go_coverprofile` coverage runner, Stage 4 Go symbol/test extraction, and an example Go profile.

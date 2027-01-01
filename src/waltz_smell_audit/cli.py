@@ -307,6 +307,7 @@ _BLOCKING_ARCH_RULES = frozenset(
         "forbidden-external-import",
         "runtime-cycle",
         "frontend-cycle",
+        "client-imports-server",
     }
 )
 
@@ -517,7 +518,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--since", help="Scan only files changed since a git ref (e.g. HEAD~1 or commit SHA)"
     )
     p_scan.add_argument(
-        "--with-cov", action="store_true", help="Also run dynamic pytest coverage check"
+        "--with-cov",
+        action="store_true",
+        help="Also run configured dynamic coverage check (pytest_json, go_coverprofile, js_coverage_summary)",
     )
     p_scan.add_argument("--db", help="Override SQLite DB path")
     p_scan.add_argument("--json", action="store_true", help="Emit JSON output")

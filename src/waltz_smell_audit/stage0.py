@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,7 @@ from typing import Any
 from waltz_smell_audit.coverage import COVERAGE_RUNNERS
 from waltz_smell_audit.evaluator import deduplicate_findings, evaluate_architecture
 from waltz_smell_audit.glob_utils import matches_any_glob
-from waltz_smell_audit.languages import ANALYZER_REGISTRY, LanguageAnalyzer
+from waltz_smell_audit.languages import ANALYZER_REGISTRY, LanguageAnalyzer, LanguageIR
 from waltz_smell_audit.models import RawFinding
 from waltz_smell_audit.profile import RepoProfile
 
@@ -190,6 +191,108 @@ def _scan_dynamic_coverage(profile: RepoProfile) -> list[RawFinding]:
     return findings
 
 
+def _matches_server_only_pkg(pkg: str, patterns: tuple[str, ...]) -> bool:
+    """Return True if an external package matches ``server-only`` or ``server_only_patterns``."""
+    if pkg == "server-only":
+        return True
+    if not patterns:
+        return False
+    if matches_any_glob(pkg, patterns):
+        return True
+    return any(pkg.startswith(f"{pat}/") for pat in patterns if not any(ch in pat for ch in "*?["))
+
+
+def _scan_nextjs_boundaries(profile: RepoProfile, ts_ir: LanguageIR) -> list[RawFinding]:
+    """Detect transitive runtime imports from ``'use client'`` modules into server-only code."""
+    client_files = sorted(
+        rel for rel, file_ir in ts_ir.files.items() if "use client" in file_ir.directives
+    )
+    if not client_files:
+        return []
+
+    patterns = profile.nextjs.server_only_patterns if profile.nextjs is not None else ()
+    findings: list[RawFinding] = []
+
+    for client_rel in client_files:
+        queue: deque[tuple[str, list[str]]] = deque([(client_rel, [client_rel])])
+        visited: set[str] = {client_rel}
+        seen_pkgs: set[str] = set()
+
+        while queue:
+            cur_rel, cur_chain = queue.popleft()
+            cur_file = ts_ir.files.get(cur_rel)
+            if cur_file is None:
+                continue
+
+            for imp in cur_file.imports:
+                if imp.is_type_only:
+                    continue
+                if imp.external_pkg is not None:
+                    pkg = imp.external_pkg
+                    if pkg not in seen_pkgs and _matches_server_only_pkg(pkg, patterns):
+                        seen_pkgs.add(pkg)
+                        chain = [*cur_chain, pkg]
+                        findings.append(
+                            RawFinding(
+                                stage="arch",
+                                rule_id="client-imports-server",
+                                category="layering",
+                                severity="critical",
+                                confidence="high",
+                                file_path=client_rel,
+                                symbol_name=pkg,
+                                summary=(
+                                    f"Client module '{client_rel}' reaches server-only package "
+                                    f"'{pkg}' via {' -> '.join(chain)}"
+                                ),
+                                evidence_quote=imp.quote,
+                                metric_value=1.0,
+                                is_count_metric=True,
+                                details={"chain": chain, "files": sorted(set(cur_chain))},
+                            )
+                        )
+                    continue
+
+                tgt_rel = imp.target_internal_unit
+                if tgt_rel is None or tgt_rel not in ts_ir.files:
+                    continue
+                tgt_file = ts_ir.files[tgt_rel]
+                # Next.js Server Actions ('use server') are explicitly callable from client modules.
+                if "use server" in tgt_file.directives:
+                    continue
+
+                if patterns and matches_any_glob(tgt_rel, patterns):
+                    if tgt_rel not in visited:
+                        visited.add(tgt_rel)
+                        chain = [*cur_chain, tgt_rel]
+                        findings.append(
+                            RawFinding(
+                                stage="arch",
+                                rule_id="client-imports-server",
+                                category="layering",
+                                severity="critical",
+                                confidence="high",
+                                file_path=client_rel,
+                                symbol_name=tgt_rel,
+                                summary=(
+                                    f"Client module '{client_rel}' reaches server-only module "
+                                    f"'{tgt_rel}' via {' -> '.join(chain)}"
+                                ),
+                                evidence_quote=imp.quote,
+                                metric_value=1.0,
+                                is_count_metric=True,
+                                details={"chain": chain, "files": sorted(set(chain))},
+                            )
+                        )
+                    continue
+
+                if tgt_rel not in visited:
+                    visited.add(tgt_rel)
+                    queue.append((tgt_rel, [*cur_chain, tgt_rel]))
+
+    return findings
+
+
 def run_stage0(profile: RepoProfile, *, with_cov: bool = False) -> Stage0Result:
     """Execute all Stage 0 deterministic scanners against ``profile.repo_path``."""
     file_snapshots: dict[str, tuple[str, int]] = {}
@@ -215,6 +318,10 @@ def run_stage0(profile: RepoProfile, *, with_cov: bool = False) -> Stage0Result:
         ir = analyzer.collect_and_parse(profile, files)
         file_snapshots.update(ir.file_snapshots)
         findings.extend(evaluate_architecture(profile, ir))
+        if lang_name == "typescript" and any(
+            "use client" in f.directives for f in ir.files.values()
+        ):
+            findings.extend(_scan_nextjs_boundaries(profile, ir))
 
     findings.extend(_scan_security_patterns(profile, all_scanned_files))
     findings.extend(_scan_test_mirrors(profile))

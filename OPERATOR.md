@@ -31,6 +31,7 @@ All commands support `--json`. Always pass `--json` when invoked by the Coordina
   ```bash
   waltz-smell-audit scan --profile <name> --full [--with-cov] --json
   ```
+  - `--with-cov` dispatches to the profile's configured `test_coverage.coverage.runner` (`pytest_json` for Python, `go_coverprofile` for Go, or `js_coverage_summary` for Vitest/Jest in TypeScript/JavaScript; falls back to `pytest_json` when legacy `test_coverage.pytest_cmd` is set). All runners execute inside an isolated `TemporaryDirectory` with `CI=1` and explicit timeouts so zero `.coverage`, `cover.out`, or `coverage/` artifacts are written inside the target repository.
 - **Fetch canonical pending findings for briefing (auto-hides active `ignored` items):**
   ```bash
   waltz-smell-audit pending --profile <name> [--include-ignored] --json
@@ -50,9 +51,9 @@ All commands support `--json`. Always pass `--json` when invoked by the Coordina
   ```bash
   waltz-smell-audit review --repo <worktree_path> --base <git_ref> [--profile <name>] [--arch-only] --json
   ```
-  - Auto-matches a registered profile from `--repo` (including linked git worktrees via `--git-common-dir`) when `--profile` is omitted; exits `0` with `{"status": "skipped", "reason": "no_matching_profile"}` when no profile matches.
+  - Auto-matches a registered profile from `--repo` via `git rev-parse --git-common-dir --show-prefix` when `--profile` is omitted — supporting regular clones, standard linked worktrees, bare-repository linked task worktrees (`repos/<name>.git` + `worktrees/<name>/<task>`), and multi-profile monorepo subdirectories; exits `0` with `{"status": "skipped", "reason": "no_matching_profile"}` when no profile matches.
   - Reads `audit.db` strictly read-only (`mode=ro`, no writes or locks) to hide previously `ignored` findings unless they deteriorated past the profile's deterioration policy (re-surfaced with `reopen_reason`).
-  - Filters Stage 0 findings to changed files (including runtime/frontend cycles touching any changed file) and classifies results into `blocking_findings` (Stage 0 security/architecture violations, `critical` smells), `advisory_findings` (`major`/`minor` smells, test mirror/LOC warnings), `ignored_hidden_count`, and `suppressed_count` (`style` or `low`-confidence smells).
+  - Filters Stage 0 findings to changed files (including multi-file findings via `details["files"]`, such as `runtime-cycle`, `frontend-cycle`, and transitive Next.js `client-imports-server` chains when an intermediate helper file changed) and classifies results into `blocking_findings` (Stage 0 security/architecture violations including `client-imports-server`, `critical` smells), `advisory_findings` (`major`/`minor` smells, test mirror/LOC warnings), `ignored_hidden_count`, and `suppressed_count` (`style` or `low`-confidence smells).
 
 ## 3. Standard Operating Loop
 

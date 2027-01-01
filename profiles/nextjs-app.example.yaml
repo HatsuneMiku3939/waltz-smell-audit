@@ -1,0 +1,146 @@
+# Example repository audit profile for a TypeScript / Next.js App Router application
+# Copy to ~/.config/waltz-smell-audit/profiles/nextjs-app.yaml and set repo_path.
+name: nextjs-app
+repo_path: ~/path/to/nextjs-app
+
+languages:
+  - typescript
+
+scan_roots:
+  typescript:
+    - app
+    - components
+    - lib
+    - server
+
+# Note: co-located *.test.*, *.spec.*, __tests__/**, and *.d.ts files are automatically skipped
+# from production architecture graphs and mirror-test source enumeration.
+exclude_paths:
+  - .next/**
+  - node_modules/**
+  - coverage/**
+  - dist/**
+  - out/**
+
+# Stage-specific agy model overrides (validated against `agy models`)
+models:
+  stage1_scan: gemini-4-hydrogen-low
+  stage2_verify: gemini-4-neon-medium
+  stage4_plan: gemini-4-neon-high
+
+deterioration:
+  # Reopen ignored quantitative findings if metric grows by >= 20%
+  metric_growth_ratio: 0.20
+  # Reopen ignored qualitative findings if target file LOC grows by >= 20%
+  file_loc_growth_ratio: 0.20
+  # Any increase in count-based violations (cycles, client->server leaks, security hits) reopens immediately
+  reopen_on_any_count_increase: true
+
+architecture:
+  # Next.js App Router layers ordered from routes down to shared libraries
+  layers:
+    app:
+      match: ["app/**"]
+      allow: ["components", "server", "lib"]
+    components:
+      match: ["components/**"]
+      allow: ["lib"]
+    server:
+      match: ["server/**"]
+      allow: ["lib"]
+    lib:
+      match: ["lib/**"]
+      allow: []
+
+  # Transitive 'use client' -> server-only boundary check (exempts 'use server' Server Actions;
+  # `import 'server-only'` is always enforced even if this list is empty).
+  nextjs:
+    server_only_patterns:
+      - lib/db/**
+      - server/**
+      - next/headers
+      - fs
+      - "@prisma/client"
+
+  # Prevent Node/server packages from being imported directly inside reusable UI components
+  forbidden_external_imports:
+    components:
+      - fs
+      - child_process
+      - "@prisma/client"
+      - next/headers
+
+  forbid_runtime_cycles: true
+
+  thresholds:
+    max_file_loc: 800
+    max_function_loc: 120
+    max_frontend_component_loc: 400
+    warn_cross_module_private_imports: false
+
+security_boundaries:
+  # Declarative regex checks for high-risk React / Next.js security boundaries
+  forbidden_patterns:
+    - id: no-dangerously-set-inner-html
+      description: Avoid raw HTML injection via dangerouslySetInnerHTML without sanitization review
+      pattern: '\bdangerouslySetInnerHTML\b'
+      paths:
+        - "app/**/*.ts"
+        - "app/**/*.tsx"
+        - "app/**/*.js"
+        - "app/**/*.jsx"
+        - "components/**/*.ts"
+        - "components/**/*.tsx"
+        - "components/**/*.js"
+        - "components/**/*.jsx"
+      severity: critical
+    - id: no-dynamic-eval
+      description: Avoid eval() or new Function() in application code
+      pattern: '\b(?:eval\s*\(|new\s+Function\s*\()'
+      paths:
+        - "**/*.ts"
+        - "**/*.tsx"
+        - "**/*.js"
+        - "**/*.jsx"
+        - "**/*.mjs"
+      severity: critical
+
+test_coverage:
+  # Co-located TS unit test mirror check (auto-checks *.test.*, *.spec.*, and __tests__/* when test_pattern is omitted)
+  mirror_rules:
+    - source_root: lib
+      test_root: lib
+      language: typescript
+      ignore_files:
+        - "index.ts"
+  # Isolated dynamic coverage via Vitest (or Jest) writing coverage-summary.json into a temp directory
+  coverage:
+    runner: js_coverage_summary
+    cmd: ["npx", "vitest", "run", "--coverage"]
+    min_module_line_coverage: 70.0
+    timeout_sec: 300
+
+review_skills:
+  max_parallel_workers: 2
+  batch_max_tokens: 35000
+  packs:
+    - id: code-smells
+      path: ~/.local/share/waltz-smell-audit/vendor/code-smells-skill
+      loader: code_smells_v1
+      paths: ["**/*"]
+      mode: merged
+      always_categories:
+        - naming
+        - structure
+        - error-handling
+        - data
+        - security
+      conditional_categories:
+        concurrency: ["server/**", "lib/**"]
+    # Optional Next.js / React specialist skill (install locally before enabling)
+    # - id: nextjs-best-practices
+    #   path: ~/.local/share/waltz-smell-audit/vendor/nextjs-best-practices
+    #   loader: generic_skill
+    #   paths: ["app/**", "components/**"]
+    #   mode: parallel
+    #   max_chars: 6000
