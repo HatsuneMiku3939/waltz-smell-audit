@@ -269,7 +269,7 @@ Tracked in `docs/exec-plans/completed/multi-language-and-pluggable-skills.md`:
 3. **M3 — Go Language Support:** Add `tree-sitter-go` analyzer, `go.mod` internal/external package resolution, `<ReceiverType>.<MethodName>` identity, co-located `*_test.go` exclusion & mirror check, isolated `go_coverprofile` coverage runner, Stage 4 Go symbol/test extraction, and an example Go profile.
 4. **M4 — TypeScript / Next.js Support:** Upgrade TS/JS analyzer with `tree-sitter-typescript` (TS/TSX), JSONC `tsconfig.json` `extends`/`paths` & extension/index/ESM resolution, `import type` exclusion, barrel re-exports, transitive Next.js `'use client'` → server-only boundary check (exempting `'use server'`), isolated `js_coverage_summary` coverage runner, Stage 4 TS/TSX extraction, and an example Next.js profile.
 
-### v0.3 Official-Tool Hybrid Backends (Planned)
-Tracked in `docs/exec-plans/active/official-tool-hybrid-backends.md`:
+### v0.3 Official-Tool Hybrid Backends (Completed)
+Tracked in `docs/exec-plans/completed/official-tool-hybrid-backends.md`:
 1. **M1 — TypeScript Official Compiler API Backend & Backend Config:** Add `AnalyzerBackendConfig` (`auto | treesitter | official`, `timeout_sec`), bundled `ts_ir_extract.mjs` single-invocation helper, `ts_official.py` integration with `auto` fallback to `tree-sitter-typescript`, and `Stage0Result.stats["backends"]`.
 2. **M2 — Go `go list -e -json` Hybrid Graph Backend & Operator Docs:** Add read-only `go_official.py` (`GOPROXY=off`, `GOSUMDB=off`, `GOFLAGS=-mod=readonly`) overlaying compiler-exact package edges onto `tree-sitter-go` file metrics, plus `OPERATOR.md` updates.

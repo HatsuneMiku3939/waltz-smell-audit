@@ -19,6 +19,10 @@ from waltz_smell_audit.languages.base import (
     SyntaxErrorRecord,
     bound_lines,
 )
+from waltz_smell_audit.languages.go_official import (
+    GoOfficialGraph,
+    collect_go_package_graph_official,
+)
 from waltz_smell_audit.profile import RepoProfile, TestMirrorRule
 
 _MAX_OUTLINE_LINES = 80
@@ -209,9 +213,13 @@ def _iter_import_specs(import_decl: Node) -> list[Node]:
 
 
 def _resolve_import_target(
-    imp_path: str, mod_info: GoModuleInfo | None
+    imp_path: str,
+    mod_info: GoModuleInfo | None,
+    official_graph: GoOfficialGraph | None = None,
 ) -> tuple[str | None, str | None]:
     """Resolve a Go import path into ``(target_internal_unit, external_pkg)``."""
+    if official_graph is not None and imp_path in official_graph.import_path_to_unit:
+        return official_graph.import_path_to_unit[imp_path], None
     if mod_info is not None:
         mod = mod_info.module_path
         base_dir = mod_info.go_mod_dir
@@ -227,7 +235,11 @@ def _resolve_import_target(
 
 
 def _extract_imports(
-    root: Node, src_bytes: bytes, lines: list[str], mod_info: GoModuleInfo | None
+    root: Node,
+    src_bytes: bytes,
+    lines: list[str],
+    mod_info: GoModuleInfo | None,
+    official_graph: GoOfficialGraph | None = None,
 ) -> tuple[ImportRef, ...]:
     """Extract normalized Go import references from top-level import declarations."""
     refs: list[ImportRef] = []
@@ -241,7 +253,7 @@ def _extract_imports(
                 continue
             lineno = spec.start_point.row + 1
             quote = lines[lineno - 1].strip() if 0 < lineno <= len(lines) else ""
-            target_unit, external_pkg = _resolve_import_target(imp_path, mod_info)
+            target_unit, external_pkg = _resolve_import_target(imp_path, mod_info, official_graph)
             refs.append(
                 ImportRef(
                     target_internal_unit=target_unit,
@@ -251,6 +263,31 @@ def _extract_imports(
                 )
             )
     return tuple(refs)
+
+
+def _collect_mod_dirs(
+    repo_root: Path,
+    discovered: Sequence[GoModuleInfo],
+    files: Sequence[Path],
+    dir_cache: dict[Path, GoModuleInfo | None],
+) -> list[Path]:
+    """Collect deduplicated ``go.mod`` directories from scan roots and scanned Go files."""
+    mod_dirs: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(go_mod_dir: str) -> None:
+        candidate = (repo_root / go_mod_dir).resolve()
+        if candidate not in seen:
+            seen.add(candidate)
+            mod_dirs.append(candidate)
+
+    for mod in discovered:
+        _add(mod.go_mod_dir)
+    for file_path in files:
+        mod_info = _find_module_for_file(repo_root, file_path, dir_cache, None)
+        if mod_info is not None:
+            _add(mod_info.go_mod_dir)
+    return mod_dirs
 
 
 def _find_go_symbol_node(root: Node, src_bytes: bytes, symbol_name: str) -> Node | None:
@@ -324,6 +361,27 @@ class GoAnalyzer:
         """Return False for co-located Go tests and generated Go files."""
         return not Path(rel_path).name.endswith(_NON_PRODUCTION_SUFFIXES)
 
+    def _resolve_official_graph(
+        self, profile: RepoProfile, mod_dirs: list[Path]
+    ) -> tuple[GoOfficialGraph | None, str]:
+        """Resolve optional ``go list`` graph according to ``profile.analyzer_backends.go``."""
+        mode = profile.analyzer_backends.go
+        timeout_sec = profile.analyzer_backends.timeout_sec
+        if mode == "treesitter":
+            return None, "treesitter"
+        if mode == "official":
+            graph = collect_go_package_graph_official(profile, mod_dirs, timeout_sec=timeout_sec)
+            return graph, "official"
+        if mode == "auto":
+            try:
+                graph = collect_go_package_graph_official(
+                    profile, mod_dirs, timeout_sec=timeout_sec
+                )
+            except RuntimeError:
+                return None, "treesitter"
+            return graph, "official"
+        return None, "treesitter"
+
     def collect_and_parse(self, profile: RepoProfile, files: list[Path]) -> LanguageIR:
         """Parse Go files into a split file/package LanguageIR."""
         repo_path = profile.repo_path
@@ -331,6 +389,8 @@ class GoAnalyzer:
         discovered = discover_go_modules(repo_root, profile.go_roots)
         fallback_mod = discovered[0] if discovered else None
         dir_cache: dict[Path, GoModuleInfo | None] = {}
+        mod_dirs = _collect_mod_dirs(repo_root, discovered, files, dir_cache)
+        official_graph, backend_used = self._resolve_official_graph(profile, mod_dirs)
 
         parser = Parser(_GO_LANGUAGE)
         file_snapshots: dict[str, tuple[str, int]] = {}
@@ -362,13 +422,22 @@ class GoAnalyzer:
 
             unit_id = Path(rel).parent.as_posix()
             mod_info = _find_module_for_file(repo_root, f, dir_cache, fallback_mod)
+            is_ignored = official_graph is not None and (
+                f.name in official_graph.ignored_files_by_unit.get(unit_id, frozenset())
+                and f.name not in official_graph.active_files_by_unit.get(unit_id, frozenset())
+            )
+            imports: tuple[ImportRef, ...] = (
+                ()
+                if is_ignored
+                else _extract_imports(root, raw_bytes, lines, mod_info, official_graph)
+            )
             files_ir[rel] = FileIR(
                 rel_path=rel,
                 unit_id=unit_id,
                 loc=loc,
                 is_frontend=False,
                 functions=_extract_functions(root, raw_bytes, lines),
-                imports=_extract_imports(root, raw_bytes, lines, mod_info),
+                imports=imports,
             )
             unit_to_files_map[unit_id].append(rel)
 
@@ -379,6 +448,7 @@ class GoAnalyzer:
             unit_to_files=unit_to_files,
             file_snapshots=file_snapshots,
             syntax_errors=syntax_errors,
+            backend_used=backend_used,
         )
 
     def resolve_mirror_test(
