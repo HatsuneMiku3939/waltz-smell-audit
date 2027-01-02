@@ -10,6 +10,7 @@ import pytest
 from waltz_smell_audit.profile import (
     DEFAULT_SMELLS_SKILL_DIR,
     VALID_ANALYZER_BACKENDS,
+    VALID_MIRROR_GRANULARITIES,
     AnalyzerBackendConfig,
     CoverageConfig,
     DeteriorationPolicy,
@@ -370,3 +371,48 @@ def test_analyzer_backends_validation_errors(
     )
     with pytest.raises(ProfileError, match=match):
         load_profile(str(yaml_path))
+
+
+def test_mirror_rule_granularity_validation(tmp_path: Path) -> None:
+    assert VALID_MIRROR_GRANULARITIES == ("file", "package")
+
+    valid_yaml = tmp_path / "valid_gran.yaml"
+    valid_yaml.write_text(
+        f"""
+name: gran-ok
+repo_path: {tmp_path}
+test_coverage:
+  mirror_rules:
+    - source_root: src
+      test_root: tests
+    - source_root: internal
+      test_root: internal
+      language: go
+      granularity: package
+    - source_root: pkg
+      test_root: pkg
+      language: go
+      granularity: file
+""",
+        encoding="utf-8",
+    )
+    profile = load_profile(str(valid_yaml))
+    assert [r.granularity for r in profile.test_mirror_rules] == ["file", "package", "file"]
+
+    for bad_val in ("module", "null", "true"):
+        bad_yaml = tmp_path / f"bad_gran_{bad_val}.yaml"
+        bad_yaml.write_text(
+            f"""
+name: gran-bad
+repo_path: {tmp_path}
+test_coverage:
+  mirror_rules:
+    - source_root: internal
+      test_root: internal
+      language: go
+      granularity: {bad_val}
+""",
+            encoding="utf-8",
+        )
+        with pytest.raises(ProfileError, match="Invalid test mirror granularity"):
+            load_profile(str(bad_yaml))

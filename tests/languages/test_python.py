@@ -68,6 +68,7 @@ def test_src_layout_module_resolution_and_layer_enforcement(tmp_path: Path) -> N
     profile = _make_src_profile(tmp_path)
     analyzer = ANALYZER_REGISTRY["python"]
     ir = analyzer.collect_and_parse(profile, sorted((tmp_path / "src").rglob("*.py")))
+    assert ir.backend_used == "ast"
     a_ir = ir.files["src/mypkg/core/a.py"]
     assert a_ir.unit_id == "mypkg.core.a"
     ext_pkgs = [imp.external_pkg for imp in a_ir.imports if imp.external_pkg is not None]
@@ -77,6 +78,7 @@ def test_src_layout_module_resolution_and_layer_enforcement(tmp_path: Path) -> N
     assert all("nonexistent_rel" not in pkg for pkg in ext_pkgs)
 
     res = run_stage0(profile)
+    assert res.stats["backends"]["python"] == "ast"
     layer_violations = [f for f in res.findings if f.rule_id == "layer-violation"]
     assert len(layer_violations) == 1
     assert layer_violations[0].symbol_name == "mypkg.core.a->mypkg.adapter.svc"

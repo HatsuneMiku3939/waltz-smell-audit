@@ -230,3 +230,80 @@ def test_stage0_nextjs_server_only_package_enforced_without_patterns(tmp_path: P
     assert boundary[0].symbol_name == "server-only"
     assert boundary[0].details["chain"] == ["app/client.tsx", "lib/secret.ts", "server-only"]
     assert boundary[0].details["files"] == ["app/client.tsx", "lib/secret.ts"]
+
+
+def test_stage0_go_package_granularity_test_mirrors(tmp_path: Path) -> None:
+    (tmp_path / "go.mod").write_text("module example.com/demo\n\ngo 1.22\n", encoding="utf-8")
+    (tmp_path / "internal" / "tested").mkdir(parents=True)
+    (tmp_path / "internal" / "untested").mkdir(parents=True)
+
+    # Package with multiple source files and one *_test.go -> passes
+    (tmp_path / "internal" / "tested" / "a.go").write_text(
+        "package tested\nfunc A() int { return 1 }\n", encoding="utf-8"
+    )
+    (tmp_path / "internal" / "tested" / "b.go").write_text(
+        "package tested\nfunc B() int { return 2 }\n", encoding="utf-8"
+    )
+    (tmp_path / "internal" / "tested" / "suite_test.go").write_text(
+        'package tested\nimport "testing"\nfunc TestSuite(t *testing.T) {}\n',
+        encoding="utf-8",
+    )
+
+    # Package with multiple source files and no *_test.go -> single finding anchored to min(files)
+    (tmp_path / "internal" / "untested" / "zeta.go").write_text(
+        "package untested\nfunc Z() int { return 1 }\n", encoding="utf-8"
+    )
+    (tmp_path / "internal" / "untested" / "alpha.go").write_text(
+        "package untested\nfunc A() int { return 2 }\n", encoding="utf-8"
+    )
+    (tmp_path / "internal" / "untested" / "doc.go").write_text(
+        "// Package untested docs.\npackage untested\n", encoding="utf-8"
+    )
+
+    profile = RepoProfile(
+        name="go-pkg-tests",
+        repo_path=tmp_path,
+        languages=("go",),
+        python_roots=(),
+        javascript_roots=(),
+        exclude_paths=(),
+        models={},
+        deterioration=DeteriorationPolicy(),
+        layers=(),
+        forbidden_external_imports={},
+        forbid_runtime_cycles=True,
+        max_file_loc=800,
+        max_function_loc=120,
+        max_frontend_component_loc=800,
+        warn_cross_module_private_imports=False,
+        security_patterns=(),
+        test_mirror_rules=(
+            TestMirrorRule(
+                source_root="internal",
+                test_root="internal",
+                ignore_files=("doc.go",),
+                language="go",
+                granularity="package",
+            ),
+        ),
+        go_roots=("internal",),
+    )
+
+    res = run_stage0(profile)
+    pkg_findings = [f for f in res.findings if f.rule_id == "missing-package-test"]
+    assert len(pkg_findings) == 1
+    hit = pkg_findings[0]
+    assert hit.stage == "test"
+    assert hit.category == "test-coverage"
+    assert hit.severity == "minor"
+    assert hit.confidence == "high"
+    assert hit.file_path == "internal/untested/alpha.go"
+    assert hit.symbol_name == "internal/untested/*_test.go"
+    assert hit.summary == "Missing package-level unit test in internal/untested"
+    assert hit.metric_value == 1.0
+    assert hit.is_count_metric is True
+    assert hit.details["files"] == [
+        "internal/untested/alpha.go",
+        "internal/untested/zeta.go",
+    ]
+    assert not any(f.rule_id == "missing-mirror-test" for f in res.findings)

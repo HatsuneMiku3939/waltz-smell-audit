@@ -17,6 +17,7 @@ DEFAULT_SMELLS_SKILL_DIR = (
 VALID_SKILL_MODES = ("merged", "parallel")
 VALID_SKILL_LOADERS = ("code_smells_v1", "generic_skill")
 VALID_ANALYZER_BACKENDS = ("auto", "treesitter", "official")
+VALID_MIRROR_GRANULARITIES = ("file", "package")
 
 
 def get_user_profiles_dir() -> Path:
@@ -79,6 +80,7 @@ class TestMirrorRule:
     ignore_files: tuple[str, ...] = ()
     language: str = "python"
     test_pattern: str | None = None
+    granularity: str = "file"
 
 
 @dataclass(frozen=True)
@@ -286,18 +288,27 @@ def _parse_test_coverage(
     test_raw: dict[str, Any],
 ) -> tuple[tuple[TestMirrorRule, ...], CoverageConfig | None]:
     """Parse test mirror rules and optional explicit coverage runner configuration."""
-    mirror_rules = tuple(
-        TestMirrorRule(
-            source_root=str(item["source_root"]),
-            test_root=str(item["test_root"]),
-            ignore_files=tuple(str(x) for x in (item.get("ignore_files") or [])),
-            language=str(item.get("language") or "python"),
-            test_pattern=(
-                str(item["test_pattern"]) if item.get("test_pattern") is not None else None
-            ),
+    parsed_rules: list[TestMirrorRule] = []
+    for item in test_raw.get("mirror_rules") or []:
+        raw_gran = item.get("granularity", "file")
+        if not isinstance(raw_gran, str) or raw_gran.strip() not in VALID_MIRROR_GRANULARITIES:
+            raise ProfileError(
+                f"Invalid test mirror granularity {raw_gran!r} "
+                f"(expected one of {', '.join(VALID_MIRROR_GRANULARITIES)})"
+            )
+        parsed_rules.append(
+            TestMirrorRule(
+                source_root=str(item["source_root"]),
+                test_root=str(item["test_root"]),
+                ignore_files=tuple(str(x) for x in (item.get("ignore_files") or [])),
+                language=str(item.get("language") or "python"),
+                test_pattern=(
+                    str(item["test_pattern"]) if item.get("test_pattern") is not None else None
+                ),
+                granularity=raw_gran.strip(),
+            )
         )
-        for item in (test_raw.get("mirror_rules") or [])
-    )
+    mirror_rules = tuple(parsed_rules)
 
     cov_raw = test_raw.get("coverage")
     coverage = (

@@ -688,3 +688,74 @@ architecture:
     assert hit["severity"] == "critical"
     assert hit["file_path"] == "app/page.tsx"
     assert hit["symbol_name"] == "lib/db/pool.ts"
+
+
+def test_cli_arch_only_then_incremental_scan_runs_stage12_once(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    from waltz_smell_audit.stage12 import run_stage1_and_stage2 as real_run_stage12
+    from waltz_smell_audit.worker import WorkerResult
+
+    repo = tmp_path / "repo"
+    (repo / "pkg").mkdir(parents=True)
+    (repo / "pkg" / "a.py").write_text("def alpha():\n    return 1\n", encoding="utf-8")
+    (repo / "pkg" / "b.py").write_text("def beta():\n    return 2\n", encoding="utf-8")
+
+    skill_md = tmp_path / "skill.md"
+    skill_md.write_text("## Keep Functions Simple\n- Avoid dead code.\n", encoding="utf-8")
+
+    profile = tmp_path / "profile.yaml"
+    profile.write_text(
+        f"""
+name: arch-then-inc
+repo_path: {repo}
+scan_roots:
+  python: [pkg]
+review_skills:
+  packs:
+    - id: general
+      path: {skill_md}
+      loader: generic_skill
+      paths: ["**/*"]
+      mode: merged
+""",
+        encoding="utf-8",
+    )
+    db = tmp_path / "audit.db"
+
+    worker_calls = 0
+
+    def _fake_worker(*, prompt: str, schema: dict, model: str) -> WorkerResult:
+        nonlocal worker_calls
+        worker_calls += 1
+        return WorkerResult(
+            structured_output={"findings": []},
+            usage={"input_tokens": 10, "output_tokens": 5},
+            duration_seconds=0.01,
+            model=model,
+        )
+
+    monkeypatch.setattr(
+        "waltz_smell_audit.cli.run_stage1_and_stage2",
+        lambda *args, **kwargs: real_run_stage12(*args, **kwargs, worker_fn=_fake_worker),
+    )
+
+    # 1. --arch-only records Stage 0 snapshots but leaves stage12_sha256 NULL
+    assert main(["scan", "--profile", str(profile), "--arch-only", "--db", str(db), "--json"]) == 0
+    out1 = json.loads(capsys.readouterr().out)
+    assert out1["stage12"] == {"skipped": True}
+    assert worker_calls == 0
+
+    # 2. Subsequent incremental scan MUST scan all files in Stage 1/2 (not 0 changed_files)
+    assert main(["scan", "--profile", str(profile), "--db", str(db), "--json"]) == 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert out2["stage12"]["changed_files"] == 2
+    assert out2["stage12"]["batches"] == 1
+    assert worker_calls == 1
+
+    # 3. Second incremental scan with unchanged files sees changed_files == 0
+    assert main(["scan", "--profile", str(profile), "--db", str(db), "--json"]) == 0
+    out3 = json.loads(capsys.readouterr().out)
+    assert out3["stage12"]["changed_files"] == 0
+    assert out3["stage12"]["batches"] == 0
+    assert worker_calls == 1

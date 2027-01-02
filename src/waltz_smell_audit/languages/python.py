@@ -298,6 +298,7 @@ class PythonAnalyzer:
             unit_to_files=unit_to_files,
             file_snapshots=file_snapshots,
             syntax_errors=syntax_errors,
+            backend_used="ast",
         )
 
     def resolve_mirror_test(

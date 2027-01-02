@@ -87,11 +87,14 @@ security_boundaries:
       severity: major
 
 test_coverage:
-  # Co-located Go unit test mirror check: internal/<pkg>/<file>.go -> internal/<pkg>/<file>_test.go
+  # Co-located Go unit test check:
+  # - granularity: package (idiomatic Go; verifies at least one *_test.go per package dir)
+  # - granularity: file    (default; enforces 1:1 internal/<pkg>/<file>.go -> <file>_test.go)
   mirror_rules:
     - source_root: internal
       test_root: internal
       language: go
+      granularity: package
       test_pattern: "{stem}_test.go"
       ignore_files:
         - "doc.go"

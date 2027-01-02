@@ -118,13 +118,19 @@ def select_changed_files(
     *,
     full: bool = False,
 ) -> list[str]:
-    """Return relative file paths needing Stage 1 scan based on content SHA-256."""
+    """Return relative file paths needing Stage 1 scan based on Stage 1/2 SHA-256."""
     if full:
         return sorted(current_snapshots.keys())
     changed: list[str] = []
     for rel_path, (sha, _loc) in sorted(current_snapshots.items()):
         prev = prev_snapshots.get(rel_path)
-        if prev is None or prev.get("content_sha256") != sha:
+        if prev is None:
+            changed.append(rel_path)
+            continue
+        prev_sha = (
+            prev["stage12_sha256"] if "stage12_sha256" in prev else prev.get("content_sha256")
+        )
+        if prev_sha != sha:
             changed.append(rel_path)
     return changed
 
