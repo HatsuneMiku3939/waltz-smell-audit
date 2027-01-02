@@ -16,13 +16,17 @@ from waltz_smell_audit.profile import (
     ReviewSkillPack,
     ReviewSkillsConfig,
     TestMirrorRule,
+    WorkerConfig,
 )
 from waltz_smell_audit.stage4 import (
+    STAGE4_SCHEMA,
     _extract_source_snippet,
     _resolve_mirror_test_context,
     generate_plan,
 )
 from waltz_smell_audit.stage12 import (
+    STAGE1_SCHEMA,
+    STAGE2_SCHEMA,
     run_stage1_and_stage2,
     select_changed_files,
     select_git_changed_files,
@@ -821,3 +825,182 @@ def test_stage12_deduplicates_identical_fingerprints_after_stage2(tmp_path: Path
     assert len(res.findings) == 1
     assert res.stats["kept"] == 1
     assert res.findings[0].severity == "major"
+
+
+def test_stage12_and_stage4_dispatch_via_profile_worker_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / "pkg").mkdir(parents=True)
+    (repo / "pkg" / "calc.py").write_text(
+        "def compute(x):\n    return x * 9999\n", encoding="utf-8"
+    )
+
+    # 1. Stage 1/2 resolves Claude backend from profile.worker when worker_fn is omitted
+    claude_calls: list[dict[str, Any]] = []
+
+    def _fake_claude_worker(**kwargs: Any) -> WorkerResult:
+        claude_calls.append(kwargs)
+        if kwargs["model"] == "claude-haiku-4-5":
+            return WorkerResult(
+                structured_output={
+                    "findings": [
+                        {
+                            "smell_id": "magic-number",
+                            "category": "data",
+                            "severity": "minor",
+                            "confidence": "high",
+                            "file_path": "pkg/calc.py",
+                            "symbol_name": "compute",
+                            "evidence_quote": "return x * 9999",
+                            "summary": "Magic multiplier 9999",
+                        }
+                    ]
+                },
+                usage={"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+                duration_seconds=0.4,
+                model=kwargs["model"],
+            )
+        return WorkerResult(
+            structured_output={
+                "verdicts": [
+                    {
+                        "index": 0,
+                        "keep": True,
+                        "severity": "minor",
+                        "confidence": "high",
+                        "refined_summary": "Name the constant 9999.",
+                        "reject_reason": "",
+                    }
+                ]
+            },
+            usage={"input_tokens": 60, "output_tokens": 15, "total_tokens": 75},
+            duration_seconds=0.3,
+            model=kwargs["model"],
+        )
+
+    monkeypatch.setattr("waltz_smell_audit.worker.run_claude_worker", _fake_claude_worker)
+
+    claude_profile = replace(
+        _sample_profile(repo),
+        models={
+            "stage1_scan": "claude-haiku-4-5",
+            "stage2_verify": "claude-sonnet-4-6",
+            "stage4_plan": "claude-opus-4-6",
+        },
+        worker=WorkerConfig(backend="claude", binary="/opt/bin/claude-custom", timeout_sec=95),
+    )
+
+    s12_empty = run_stage1_and_stage2(
+        claude_profile,
+        current_snapshots={"pkg/calc.py": ("sha1", 2)},
+        prev_snapshots={"pkg/calc.py": {"stage12_sha256": "sha1"}},
+    )
+    assert s12_empty.stats["worker_backend"] == "claude"
+    assert claude_calls == []
+
+    s12 = run_stage1_and_stage2(
+        claude_profile,
+        current_snapshots={"pkg/calc.py": ("sha1", 2)},
+        prev_snapshots={},
+    )
+    assert s12.stats["worker_backend"] == "claude"
+    assert len(claude_calls) == 2
+    assert all(c["claude_bin"] == "/opt/bin/claude-custom" for c in claude_calls)
+    assert all(c["timeout_sec"] == 95 for c in claude_calls)
+    assert len(s12.findings) == 1
+
+    # 2. Stage 4 resolves Codex backend from profile.worker when worker_fn is omitted
+    codex_calls: list[dict[str, Any]] = []
+
+    def _fake_codex_worker(**kwargs: Any) -> WorkerResult:
+        codex_calls.append(kwargs)
+        return WorkerResult(
+            structured_output={
+                "title": "Extract constant multiplier",
+                "executive_summary": "Replace inline literal 9999 with a named constant.",
+                "safety_net_tests": [],
+                "refactoring_proposals": [],
+                "guardrail_designs": [],
+                "risks_and_verification": ["Run pytest"],
+            },
+            usage={"input_tokens": 200, "output_tokens": 80, "total_tokens": 280},
+            duration_seconds=1.1,
+            model=kwargs["model"],
+        )
+
+    monkeypatch.setattr("waltz_smell_audit.worker.run_codex_worker", _fake_codex_worker)
+
+    codex_profile = replace(
+        _sample_profile(repo),
+        models={"stage4_plan": "gpt-5.4"},
+        worker=WorkerConfig(backend="codex", binary="/opt/bin/codex-custom", timeout_sec=300),
+    )
+
+    plan_res = generate_plan(
+        profile=codex_profile,
+        git_sha="abc1234",
+        planned_findings=[
+            {
+                "id": "f_codex1",
+                "status": "planned_refactor",
+                "with_safety_net": False,
+                "with_guardrail": False,
+                "severity": "minor",
+                "rule_id": "magic-number",
+                "file_path": "pkg/calc.py",
+                "symbol_name": "compute",
+                "summary": "Magic multiplier 9999",
+                "triage_reason": "clarify constant",
+            }
+        ],
+        plans_dir=tmp_path / "plans",
+    )
+    assert len(codex_calls) == 1
+    assert codex_calls[0]["codex_bin"] == "/opt/bin/codex-custom"
+    assert codex_calls[0]["model"] == "gpt-5.4"
+    assert codex_calls[0]["timeout_sec"] == 300
+    assert plan_res.output_path.is_file()
+
+
+def _iter_object_schemas(node: Any, path: str = "$") -> list[tuple[str, dict[str, Any]]]:
+    found: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(node, dict):
+        if node.get("type") == "object" or "properties" in node:
+            found.append((path, node))
+        for key, value in node.items():
+            if key == "properties" and isinstance(value, dict):
+                for prop_name, prop_schema in value.items():
+                    found.extend(
+                        _iter_object_schemas(prop_schema, f"{path}.properties.{prop_name}")
+                    )
+            else:
+                found.extend(_iter_object_schemas(value, f"{path}.{key}"))
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            found.extend(_iter_object_schemas(item, f"{path}[{idx}]"))
+    return found
+
+
+@pytest.mark.parametrize(
+    ("name", "schema"),
+    [
+        ("STAGE1_SCHEMA", STAGE1_SCHEMA),
+        ("STAGE2_SCHEMA", STAGE2_SCHEMA),
+        ("STAGE4_SCHEMA", STAGE4_SCHEMA),
+    ],
+)
+def test_stage_schemas_satisfy_strict_object_rules(name: str, schema: dict[str, Any]) -> None:
+    object_nodes = _iter_object_schemas(schema)
+    assert object_nodes, f"{name} must contain at least one object schema"
+    for path, node in object_nodes:
+        props = node.get("properties", {})
+        required = node.get("required", [])
+        assert isinstance(props, dict), f"{name} {path}: properties must be a dict"
+        assert isinstance(required, list), f"{name} {path}: required must be a list"
+        assert set(required) == set(props.keys()), (
+            f"{name} {path}: required {sorted(required)} != properties {sorted(props.keys())}"
+        )
+        assert node.get("additionalProperties") is False, (
+            f"{name} {path}: additionalProperties must be False"
+        )
