@@ -14,7 +14,7 @@ A user can verify the outcome end-to-end by running `waltz-smell-audit scan --pr
 
 - [x] (2027-01-01 18:10Z) Updated `docs/DESIGN.md` with Section 7.5 (Official-Tool Hybrid Backends) and authored this ExecPlan, then refined both after live-verified advisor review against TypeScript 7.0.2 and Go 1.26.5 toolchains.
 - [x] (2027-01-01 18:24Z) Milestone 1: `AnalyzerBackendConfig` in `profile.py`, `Stage0Result.stats["backends"]`, and TypeScript official Compiler API hybrid backend (`ts_official.py` + bundled `ts_ir_extract.mjs` supporting both TS <= 6.x and TS 7.x `typescript/unstable/sync`).
-- [ ] Milestone 2: Go `go list -mod=readonly -e -deps -json=...` offline read-only hybrid graph backend (`go_official.py`), `OPERATOR.md` update, and live verification on real TypeScript and Go repositories.
+- [x] (2027-01-01 18:35Z) Milestone 2: Go `go list -mod=readonly -e -deps -json=...` offline read-only hybrid graph backend (`go_official.py`), `OPERATOR.md` update, and live verification on real TypeScript and Go repositories.
 
 ## Surprises & Discoveries
 
@@ -46,7 +46,12 @@ A user can verify the outcome end-to-end by running `waltz-smell-audit scan --pr
 
 ## Outcomes & Retrospective
 
-Pending milestone execution. Update this section after each milestone PR is merged and verified.
+Both milestones (M1 and M2) were implemented, independently verified (`ruff`, `pytest -rs`, self-dogfooding `waltz-smell-audit review`, and live verification against real TypeScript 7.0.2 and Go 1.26.5 repositories), and approved via independent code review with zero SQLite DDL migrations and zero target-repository pollution.
+
+- **M1 (PR #7):** Added `AnalyzerBackendConfig` (`auto` | `treesitter` | `official`, `timeout_sec`), `stage0.backends`, bundled single-invocation `ts_ir_extract.mjs` (supporting both classic TS <= 6.x and TS 7.x `typescript/unstable/sync`), and `ts_official.py` with `auto` fallback to `tree-sitter-typescript`. Eliminated the false `syntax-error` on a 182-file TS 7.0.2 repository.
+- **M2 (PR #8):** Added offline, read-only `go_official.py` (`go list -mod=readonly -e -deps -json=...` with `GOPROXY=off`, `GOSUMDB=off`, `GOTOOLCHAIN=local`), handling `go.work` (`work` pattern + `Module.Main` guard), local `replace` aliases via `-deps`, `CgoFiles` preservation, and `IgnoredGoFiles` import suppression, plus updated `OPERATOR.md`.
+
+Key lesson: Live-probing real toolchains during advisor review caught both TypeScript 7.0's `typescript/unstable/sync` API break and Go 1.21+'s `GOTOOLCHAIN=local` requirement before a single line of implementation code was written, and independent PR review caught the subtle `Module.Main` check for locally replaced non-workspace modules under `go.work`.
 
 ## Context and Orientation
 
@@ -135,6 +140,14 @@ Milestone 1 verification (`feat/v03-m1-ts-official`):
     .venv/bin/pytest -rs                      # 98 passed in 0.86s (0 skipped)
     # self-dogfood review --repo . --base master --arch-only: blocking_count=0, advisory_count=0
     # Local TS 7.0.2 test repo (182 files): backends.typescript="official", 0 syntax-errors, clean git status
+
+Milestone 2 verification (`feat/v03-m2-go-official`):
+
+    .venv/bin/ruff check src tests            # All checks passed!
+    .venv/bin/ruff format --check src tests   # 47 files already formatted
+    .venv/bin/pytest -rs                      # 108 passed in 1.04s (0 skipped)
+    # self-dogfood review --repo . --base master --arch-only: blocking_count=0, advisory_count=0
+    # Local Go 1.26.5 test repo (92 files): backends.go="official", clean git status
 
 Update this section with concise transcripts as each milestone completes.
 

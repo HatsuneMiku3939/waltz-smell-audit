@@ -55,6 +55,24 @@ All commands support `--json`. Always pass `--json` when invoked by the Coordina
   - Reads `audit.db` strictly read-only (`mode=ro`, no writes or locks) to hide previously `ignored` findings unless they deteriorated past the profile's deterioration policy (re-surfaced with `reopen_reason`).
   - Filters Stage 0 findings to changed files (including multi-file findings via `details["files"]`, such as `runtime-cycle`, `frontend-cycle`, and transitive Next.js `client-imports-server` chains when an intermediate helper file changed) and classifies results into `blocking_findings` (Stage 0 security/architecture violations including `client-imports-server`, `critical` smells), `advisory_findings` (`major`/`minor` smells, test mirror/LOC warnings), `ignored_hidden_count`, and `suppressed_count` (`style` or `low`-confidence smells).
 
+### Stage 0 Analyzer Backends (`analyzer_backends` & `stage0.backends`)
+
+Profiles accept an optional `analyzer_backends:` block controlling TypeScript/JavaScript and Go Stage 0 analysis:
+
+```yaml
+analyzer_backends:
+  typescript: auto   # auto | treesitter | official
+  go: auto           # auto | treesitter | official
+  timeout_sec: 30    # per-invocation subprocess timeout (>= 1)
+```
+
+- **`auto` (default):** Uses official language tooling when available and falls back cleanly to in-process `tree-sitter` on unavailability or failure:
+  - TypeScript: invokes Node + the target repository's installed `typescript` compiler (supports classic TS <= 6.x and TS 7.x `typescript/unstable/sync`) in a single read-only pass.
+  - Go: overlays compiler-exact package edges and build-tag-excluded files from offline, read-only `go list -mod=readonly -e -deps` (`GOPROXY=off`, `GOSUMDB=off`, `GOTOOLCHAIN=local`) onto `tree-sitter-go` function metrics.
+- **`treesitter`:** Forces pure in-process `tree-sitter` with zero subprocess calls. Use this for offline fixtures or untrusted repositories where executing target `node_modules` or external toolchains is undesirable.
+- **`official`:** Strict compiler-backed mode; exits with code `1` (`EXIT_ERROR`) if the toolchain is missing, times out past `timeout_sec`, or fails.
+- **JSON output (`stage0.backends`):** `scan --json` and `review --json` report the active backend per scanned language under `stage0.backends` (for example, `{"typescript": "official", "go": "official"}` or `"treesitter"`).
+
 ## 3. Standard Operating Loop
 
 1. **Scan (when requested):** Run `scan --profile <name> --json` (or `--arch-only` for a quick structural check).
@@ -82,7 +100,7 @@ All commands support `--json`. Always pass `--json` when invoked by the Coordina
   - `STALE_SNAPSHOT`: Target repo HEAD changed since `pending`. Inform the user and ask whether to re-run `scan`. Never pass `--allow-stale` without explicit user instruction.
   - `LOCKED`: Another audit process holds the lock. Report and retry after it finishes.
   - `PROFILE_NOT_FOUND` / `NO_PLANNED_FINDINGS` / `INVALID_TRANSITION`: Translate clearly to the user.
-- `1` (`EXIT_ERROR`): Runtime or worker failure (e.g. `agy` timeout or invalid schema). Report error text verbatim and stop.
+- `1` (`EXIT_ERROR`): Runtime or worker failure (e.g. `agy` timeout, invalid schema, or unavailable/failing `official` analyzer backend). Report error text verbatim and stop.
 
 ## 5. Safety Boundaries
 
