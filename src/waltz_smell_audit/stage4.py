@@ -12,7 +12,7 @@ from typing import Any
 from waltz_smell_audit.languages import ANALYZER_REGISTRY, bound_lines, get_analyzer_for_path
 from waltz_smell_audit.profile import RepoProfile
 from waltz_smell_audit.store import DEFAULT_DATA_DIR
-from waltz_smell_audit.worker import WorkerResult, run_agy_worker
+from waltz_smell_audit.worker import WorkerResult, resolve_worker_fn
 
 DEFAULT_STAGE4_MODEL = "gemini-4-neon-high"
 DEFAULT_PLANS_DIR = DEFAULT_DATA_DIR / "plans"
@@ -281,9 +281,10 @@ def generate_plan(
     git_sha: str,
     planned_findings: list[dict[str, Any]],
     plans_dir: Path | None = None,
-    worker_fn: Callable[..., WorkerResult] = run_agy_worker,
+    worker_fn: Callable[..., WorkerResult] | None = None,
 ) -> PlanResult:
     """Generate a local markdown refactoring & guardrail proposal for triaged findings."""
+    effective_worker_fn = worker_fn if worker_fn is not None else resolve_worker_fn(profile.worker)
     model = profile.models.get("stage4_plan", DEFAULT_STAGE4_MODEL)
 
     prompt_lines = [
@@ -319,11 +320,11 @@ def generate_plan(
         if ctx:
             prompt_lines.append(ctx)
 
-    res = worker_fn(
+    res = effective_worker_fn(
         prompt="\n".join(prompt_lines),
         schema=STAGE4_SCHEMA,
         model=model,
-        timeout_sec=240,
+        timeout_sec=max(240, profile.worker.timeout_sec),
     )
 
     finding_ids = [str(f["id"]) for f in planned_findings]

@@ -18,6 +18,7 @@ VALID_SKILL_MODES = ("merged", "parallel")
 VALID_SKILL_LOADERS = ("code_smells_v1", "generic_skill")
 VALID_ANALYZER_BACKENDS = ("auto", "treesitter", "official")
 VALID_MIRROR_GRANULARITIES = ("file", "package")
+VALID_WORKER_BACKENDS = ("agy", "claude", "codex")
 
 
 def get_user_profiles_dir() -> Path:
@@ -124,6 +125,13 @@ class AnalyzerBackendConfig:
 
 
 @dataclass(frozen=True)
+class WorkerConfig:
+    backend: str = "agy"
+    binary: str | None = None
+    timeout_sec: int = 180
+
+
+@dataclass(frozen=True)
 class DeteriorationPolicy:
     metric_growth_ratio: float = 0.20
     file_loc_growth_ratio: float = 0.20
@@ -158,6 +166,7 @@ class RepoProfile:
     coverage: CoverageConfig | None = None
     review_skills: ReviewSkillsConfig | None = None
     analyzer_backends: AnalyzerBackendConfig = field(default_factory=AnalyzerBackendConfig)
+    worker: WorkerConfig = field(default_factory=WorkerConfig)
 
     def effective_coverage_config(self) -> CoverageConfig | None:
         """Return explicit coverage config or synthesize pytest_json from legacy pytest_cmd."""
@@ -483,6 +492,41 @@ def _parse_analyzer_backends(raw_cfg: Any, profile_path: Path) -> AnalyzerBacken
     )
 
 
+def _parse_worker(raw_cfg: Any, profile_path: Path) -> WorkerConfig:
+    """Parse and validate optional top-level ``worker`` configuration."""
+    if raw_cfg is None:
+        return WorkerConfig()
+    if not isinstance(raw_cfg, dict):
+        raise ProfileError(f"Invalid 'worker' section in {profile_path}")
+
+    backend_raw = raw_cfg.get("backend", "agy")
+    if not isinstance(backend_raw, str) or backend_raw.strip() not in VALID_WORKER_BACKENDS:
+        raise ProfileError(
+            f"Invalid worker backend in {profile_path}: {backend_raw!r} "
+            f"(expected one of {', '.join(VALID_WORKER_BACKENDS)})"
+        )
+    backend = backend_raw.strip()
+
+    binary_raw = raw_cfg.get("binary")
+    if binary_raw is None:
+        binary = None
+    elif isinstance(binary_raw, str) and binary_raw.strip():
+        binary = binary_raw.strip()
+    else:
+        raise ProfileError(
+            f"Invalid 'worker.binary' in {profile_path}: {binary_raw!r} "
+            "(expected null or a non-empty string)"
+        )
+
+    timeout_sec = _require_int(
+        raw_cfg.get("timeout_sec", 180),
+        field_name="worker.timeout_sec",
+        minimum=1,
+        profile_path=profile_path,
+    )
+    return WorkerConfig(backend=backend, binary=binary, timeout_sec=timeout_sec)
+
+
 def load_profile(profile_ref: str, profiles_dir: Path | None = None) -> RepoProfile:
     """Load and validate a repository audit profile YAML."""
     path = resolve_profile_path(profile_ref, profiles_dir=profiles_dir)
@@ -553,6 +597,7 @@ def load_profile(profile_ref: str, profiles_dir: Path | None = None) -> RepoProf
     mirror_rules, coverage = _parse_test_coverage(test_raw)
     review_skills = _parse_review_skills(raw.get("review_skills"), path)
     analyzer_backends = _parse_analyzer_backends(raw.get("analyzer_backends"), path)
+    worker = _parse_worker(raw.get("worker"), path)
 
     return RepoProfile(
         name=name,
@@ -583,4 +628,5 @@ def load_profile(profile_ref: str, profiles_dir: Path | None = None) -> RepoProf
         coverage=coverage,
         review_skills=review_skills,
         analyzer_backends=analyzer_backends,
+        worker=worker,
     )

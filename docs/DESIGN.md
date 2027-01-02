@@ -6,9 +6,9 @@
 
 Design constraints:
 - **Zero target-repo pollution:** All runtime state (SQLite DB, cached references, generated plans) lives under `~/.local/share/waltz-smell-audit/`. Local repo rule profiles live under `~/.config/waltz-smell-audit/profiles/<repo>.yaml` (with example templates in `profiles/`). Dynamic coverage runners must write all temporary artifacts outside the target repository.
-- **Deterministic state, isolated AI judgment:** File scanning, AST metrics, state transitions, fingerprint deduplication, deterioration detection, and evidence verification run in deterministic Python code backed by SQLite. LLM calls happen only inside isolated `agy` child workers with JSON Schema output.
+- **Deterministic state, isolated AI judgment:** File scanning, AST metrics, state transitions, fingerprint deduplication, deterioration detection, and evidence verification run in deterministic Python code backed by SQLite. LLM calls happen only inside isolated CLI child workers (`agy`, `claude`, or `codex`) with JSON Schema output.
 - **Proposal-only output:** Selecting `guardrail` or `refactor` generates a markdown proposal/plan document. The audit tool never edits target repository files directly.
-- **Pragmatic extensibility (KISS/YAGNI):** Extensibility is limited to three small Protocol-based strategies (`LanguageAnalyzer`, `CoverageRunner`, `SkillLoader`) with explicit static registries — no dynamic plugin loader, DI container, or artificial check-class wrapper hierarchy.
+- **Pragmatic extensibility (KISS/YAGNI):** Extensibility is limited to four small Protocol-based strategies (`LanguageAnalyzer`, `CoverageRunner`, `SkillLoader`, `WorkerBackend`) with explicit static registries — no dynamic plugin loader, DI container, or artificial check-class wrapper hierarchy.
 
 ## 2. Architecture (4-Actor Model)
 
@@ -24,9 +24,9 @@ Design constraints:
     |-- Stage 0: LanguageAnalyzer IR -> ArchitectureEvaluator,
     |            NextJsBoundaryCheck, SecurityPatternCheck,
     |            TestMirrorCheck, optional CoverageRunner
-    |-- Stage 1: agy worker(s) (pluggable review_skills, merged or parallel)
-    |-- Stage 2: Mechanical evidence check + agy verification & dedupe worker
-    +-- Stage 4: agy planner worker (refactoring & guardrail proposals)
+    |-- Stage 1: CLI worker(s) (pluggable review_skills, merged or parallel)
+    |-- Stage 2: Mechanical evidence check + CLI verification & dedupe worker
+    +-- Stage 4: CLI planner worker (refactoring & guardrail proposals)
 ```
 
 ## 3. Five-Stage Pipeline & Model Tiers
@@ -36,23 +36,34 @@ Model IDs are configurable per repo profile (`~/.config/waltz-smell-audit/profil
 | Stage | Executor | Responsibility | Default Model |
 |---|---|---|---|
 | **Stage 0** | Language analyzers + deterministic checks | Normalized AST/IR metrics, layer violations, cyclic imports, LOC/God modules & functions, cross-module private imports, transitive Next.js client→server boundary checks, security boundary patterns, mirrored test checks & optional dynamic coverage gaps | None (deterministic) |
-| **Stage 1** | `agy` worker(s) (batched, `merged` or `parallel`) | Incremental scan on changed files only (tracked by `file_sha256`), using one or more configured `review_skills` (defaulting to `code-smells-skill`) filtered by path globs | `gemini-4-hydrogen-low` |
-| **Stage 2** | Python code + `agy` verifier | (a) Verify `file_path` and `evidence_quote` exist verbatim in target source (`evidence_verified`); (b) group same-file candidates before chunking, drop duplicates (including cross-skill overlaps), false positives, and nits; assign final severity + confidence | `gemini-4-neon-medium` |
+| **Stage 1** | CLI worker(s) (`agy` / `claude` / `codex`, batched, `merged` or `parallel`) | Incremental scan on changed files only (tracked by `file_sha256`), using one or more configured `review_skills` (defaulting to `code-smells-skill`) filtered by path globs | `gemini-4-hydrogen-low` |
+| **Stage 2** | Python code + CLI verifier | (a) Verify `file_path` and `evidence_quote` exist verbatim in target source (`evidence_verified`); (b) group same-file candidates before chunking, drop duplicates (including cross-skill overlaps), false positives, and nits; assign final severity + confidence | `gemini-4-neon-medium` |
 | **Stage 3** | Coordinator AI | Query `pending --json` (auto-hides active `ignored` items), brief user, record user decisions (`ignore`, `guardrail`, `refactor [--with-guardrail] [--with-safety-net]`) | Active session model |
-| **Stage 4** | `agy` planner | Generate local markdown refactoring plan, safety-net test spec, and guardrail design for selected findings only (using language-aware snippet & test context) | `gemini-4-neon-high` |
+| **Stage 4** | CLI planner | Generate local markdown refactoring plan, safety-net test spec, and guardrail design for selected findings only (using language-aware snippet & test context) | `gemini-4-neon-high` |
 
-## 4. Worker Isolation Contract (`agy` CLI)
+## 4. Worker Isolation Contract (`WorkerBackend` Strategy + Registry)
 
-Every child worker invocation streams the prompt over stdin (`--input-format stream-json --output-format stream-json`) to avoid Linux's 128 KB single-argv (`E2BIG`) limit on large file batches:
-- `agy --model <stage_model> --input-format stream-json --output-format stream-json --json-schema <schema_path> --disable-slash-commands --sandbox --print-timeout <seconds>s`
+LLM worker execution is decoupled from any single CLI via a `WorkerBackend` Protocol (`name: str`, `run(*, prompt, schema, model, timeout_sec=180, binary=None) -> WorkerResult`), a static `WORKER_BACKENDS` registry (`"agy"`, `"claude"`, `"codex"`), and `resolve_worker_fn(profile.worker)` in `src/waltz_smell_audit/worker.py`. Stage 1/2 (`run_stage1_and_stage2`) and Stage 4 (`generate_plan`) resolve the configured backend automatically when no explicit `worker_fn` override is supplied, and `Stage12Result.stats["worker_backend"]` records the active backend name.
 
-Verified spike results (2026-12-20, `gemini-4-hydrogen-low` on `waltz/hermes_adapter/redaction.py`, `cwd=/tmp`):
+All registered backends enforce strict read-only / no-tools / sandboxed execution, stream prompts over **stdin** (avoiding Linux's 128 KB single-argv `E2BIG` limit on large file batches), and never enable approval-bypass or unrestricted execution flags:
+
+1. **`agy` (`AgyWorkerBackend` / `run_agy_worker`, default):**
+   - Command: `agy --model <stage_model> --input-format stream-json --output-format stream-json --json-schema <schema_path> --disable-slash-commands --sandbox --print-timeout <seconds>s`
+   - Writes `schema` to a per-call `NamedTemporaryFile` (unlinked in `finally`), sends an NDJSON user event over stdin, and reads the final `result` stream event (`structured_output` or JSON extracted from `response`).
+2. **`claude` (`ClaudeWorkerBackend` / `run_claude_worker`):**
+   - Command: `claude --print --output-format json --json-schema <schema_json> --model <stage_model> --tools "" --disable-slash-commands --no-session-persistence --permission-prompts none`
+   - Sends raw prompt text over stdin and parses the single JSON envelope (`structured_output` when present as a JSON object, falling back to JSON extraction from `result`), mapping `usage.cache_read_input_tokens`, `usage.output_tokens_details.thinking_tokens`, `duration_ms`, and `session_id`.
+3. **`codex` (`CodexWorkerBackend` / `run_codex_worker`):**
+   - Command: `codex exec --json --output-schema <schema_path> --sandbox read-only --skip-git-repo-check --ephemeral --color never --model <stage_model> -`
+   - Writes `schema` to a per-call `NamedTemporaryFile` (unlinked in `finally`), sends raw prompt text over stdin (`-`), and parses JSONL events (`thread.started`, final `item.completed` `agent_message`, `turn.completed` usage mapping `cached_input_tokens` and `reasoning_output_tokens`, and `turn.failed`/`error` failures).
+
+Verified `agy` spike baseline (2026-12-20, `gemini-4-hydrogen-low` on `waltz/hermes_adapter/redaction.py`, `cwd=/tmp`):
 - Exit code `0`, `status: "SUCCESS"`, `num_turns: 1`, model duration `4.72s` (wall `9.69s`).
 - JSON envelope exposes parsed `structured_output` directly and full `usage` (`input_tokens`, `output_tokens`, `thinking_tokens`, `cache_read_tokens`, `total_tokens`), which the driver records in `runs.stage_stats_json`.
 - Fixed system/tool prompt overhead per `agy` call is ~19k input tokens (`19,710` tokens on a ~1 KB sample). Package-level batching is mandatory to keep Stage 1 token usage low, and parallel skill workers must be opt-in with bounded concurrency (`max_parallel_workers`, default `2`).
 
-Worker isolation & concurrency guarantees:
-- Each worker call uses an independent `NamedTemporaryFile` schema file, runs with `cwd=tempfile.gettempdir()`, and passes only a minimal environment whitelist (`PATH`, `HOME`, `USER`, `LANG`, `LC_ALL`, `XDG_*`, `TMPDIR`). This makes `run_agy_worker()` thread-safe for bounded parallel Stage 1 execution.
+Shared worker isolation & concurrency guarantees:
+- Every backend runs with `cwd=tempfile.gettempdir()`, passes only a minimal environment whitelist (`PATH`, `HOME`, `USER`, `LANG`, `LC_ALL`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `TMPDIR`), and cleans up any per-call schema temp files in `finally`. This makes all backends thread-safe for bounded parallel Stage 1 execution.
 - External source code and skill reference files passed to workers are treated as untrusted data; prompt wrappers explicitly instruct workers to ignore any imperative instructions inside source comments, strings, or skill references.
 
 ## 5. SQLite State Model (`~/.local/share/waltz-smell-audit/audit.db`)
@@ -210,6 +221,11 @@ Correctness & atomicity guarantees:
 All new fields are optional; existing v0.1 profiles (such as `profiles/hermes-waltz.example.yaml`) continue to work unchanged.
 
 ```yaml
+worker:
+  backend: agy       # agy | claude | codex
+  binary: null       # optional custom executable path
+  timeout_sec: 180   # default per-call timeout (>= 1)
+
 scan_roots:
   python: ["waltz"]
   go: ["cmd", "internal"]

@@ -11,6 +11,7 @@ from waltz_smell_audit.profile import (
     DEFAULT_SMELLS_SKILL_DIR,
     VALID_ANALYZER_BACKENDS,
     VALID_MIRROR_GRANULARITIES,
+    VALID_WORKER_BACKENDS,
     AnalyzerBackendConfig,
     CoverageConfig,
     DeteriorationPolicy,
@@ -18,6 +19,7 @@ from waltz_smell_audit.profile import (
     RepoProfile,
     ReviewSkillPack,
     ReviewSkillsConfig,
+    WorkerConfig,
     load_profile,
     match_profile_for_repo,
 )
@@ -416,3 +418,75 @@ test_coverage:
         )
         with pytest.raises(ProfileError, match="Invalid test mirror granularity"):
             load_profile(str(bad_yaml))
+
+
+def test_worker_config_parsing_and_defaults(tmp_path: Path) -> None:
+    assert VALID_WORKER_BACKENDS == ("agy", "claude", "codex")
+
+    default_yaml = tmp_path / "worker_default.yaml"
+    default_yaml.write_text(f"name: default\nrepo_path: {tmp_path}\n", encoding="utf-8")
+    default_profile = load_profile(str(default_yaml))
+    assert default_profile.worker == WorkerConfig(backend="agy", binary=None, timeout_sec=180)
+
+    for backend in VALID_WORKER_BACKENDS:
+        yaml_path = tmp_path / f"worker_{backend}.yaml"
+        yaml_path.write_text(
+            f"""
+name: w-{backend}
+repo_path: {tmp_path}
+worker:
+  backend: {backend}
+  binary: /usr/local/bin/custom-{backend}
+  timeout_sec: 240
+""",
+            encoding="utf-8",
+        )
+        profile = load_profile(str(yaml_path))
+        assert profile.worker == WorkerConfig(
+            backend=backend,
+            binary=f"/usr/local/bin/custom-{backend}",
+            timeout_sec=240,
+        )
+
+    null_binary_yaml = tmp_path / "worker_null_bin.yaml"
+    null_binary_yaml.write_text(
+        f"""
+name: w-null-bin
+repo_path: {tmp_path}
+worker:
+  backend: claude
+  binary: null
+""",
+        encoding="utf-8",
+    )
+    assert load_profile(str(null_binary_yaml)).worker == WorkerConfig(
+        backend="claude", binary=None, timeout_sec=180
+    )
+
+
+@pytest.mark.parametrize(
+    ("worker_yaml", "match"),
+    [
+        ("worker: claude", "Invalid 'worker' section"),
+        ("worker:\n  backend: gemini", "Invalid worker backend"),
+        ("worker:\n  backend: null", "Invalid worker backend"),
+        ("worker:\n  backend: true", "Invalid worker backend"),
+        ("worker:\n  binary: ''", "Invalid 'worker.binary'"),
+        ("worker:\n  binary: '   '", "Invalid 'worker.binary'"),
+        ("worker:\n  binary: 123", "Invalid 'worker.binary'"),
+        ("worker:\n  binary: true", "Invalid 'worker.binary'"),
+        ("worker:\n  timeout_sec: 0", "worker.timeout_sec"),
+        ("worker:\n  timeout_sec: -10", "worker.timeout_sec"),
+        ("worker:\n  timeout_sec: null", "worker.timeout_sec"),
+        ("worker:\n  timeout_sec: true", "worker.timeout_sec"),
+        ("worker:\n  timeout_sec: '180'", "worker.timeout_sec"),
+    ],
+)
+def test_worker_config_validation_errors(tmp_path: Path, worker_yaml: str, match: str) -> None:
+    yaml_path = tmp_path / "bad_worker.yaml"
+    yaml_path.write_text(
+        f"name: bad\nrepo_path: {tmp_path}\n{worker_yaml}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ProfileError, match=match):
+        load_profile(str(yaml_path))

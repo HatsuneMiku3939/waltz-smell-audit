@@ -15,7 +15,7 @@ from waltz_smell_audit.glob_utils import matches_any_glob
 from waltz_smell_audit.models import RawFinding
 from waltz_smell_audit.profile import RepoProfile, ReviewSkillPack, ReviewSkillsConfig
 from waltz_smell_audit.smells_ref import SKILL_LOADERS, LoadedSkillRef
-from waltz_smell_audit.worker import WorkerResult, run_agy_worker
+from waltz_smell_audit.worker import WorkerResult, resolve_worker_fn
 
 DEFAULT_STAGE1_MODEL = "gemini-4-hydrogen-low"
 DEFAULT_STAGE2_MODEL = "gemini-4-neon-medium"
@@ -43,6 +43,7 @@ STAGE1_SCHEMA: dict[str, Any] = {
                     "summary": {"type": "string"},
                 },
                 "required": [
+                    "skill_id",
                     "smell_id",
                     "category",
                     "severity",
@@ -607,7 +608,7 @@ def run_stage1_and_stage2(
     full: bool = False,
     explicit_files: list[str] | None = None,
     diff_base_ref: str | None = None,
-    worker_fn: Callable[..., WorkerResult] = run_agy_worker,
+    worker_fn: Callable[..., WorkerResult] | None = None,
     skill_dir: Path | None = None,
 ) -> Stage12Result:
     """Run incremental batched Stage 1 scan, mechanical evidence check, and Stage 2 verification."""
@@ -629,6 +630,7 @@ def run_stage1_and_stage2(
             findings=[],
             scanned_files=[],
             stats={
+                "worker_backend": profile.worker.backend,
                 "changed_files": len(changed_files),
                 "batches": 0,
                 "diff_base_ref": effective_diff_base,
@@ -641,6 +643,7 @@ def run_stage1_and_stage2(
             },
         )
 
+    effective_worker_fn = worker_fn if worker_fn is not None else resolve_worker_fn(profile.worker)
     stage1_model = profile.models.get("stage1_scan", DEFAULT_STAGE1_MODEL)
     stage2_model = profile.models.get("stage2_verify", DEFAULT_STAGE2_MODEL)
 
@@ -654,7 +657,7 @@ def run_stage1_and_stage2(
     task_results = _execute_stage1_tasks(
         tasks,
         max_workers=review_skills.max_parallel_workers,
-        worker_fn=worker_fn,
+        worker_fn=effective_worker_fn,
     )
 
     usage_acc: dict[str, int] = {}
@@ -668,11 +671,12 @@ def run_stage1_and_stage2(
         kept_findings, verifier_rejected = _run_stage2_verification(
             verified_candidates,
             stage2_model=stage2_model,
-            worker_fn=worker_fn,
+            worker_fn=effective_worker_fn,
             usage_acc=usage_acc,
         )
 
     stats = {
+        "worker_backend": profile.worker.backend,
         "changed_files": len(changed_files),
         "batches": len(tasks),
         "diff_base_ref": effective_diff_base,
