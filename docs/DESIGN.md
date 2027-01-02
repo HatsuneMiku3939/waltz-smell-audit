@@ -164,6 +164,26 @@ Supporting shared fixes:
 - **Unified glob helper (`glob_utils.py` or `profile.py`):** consolidate the three divergent glob matchers (`stage0._is_excluded`, `stage0._matches_glob`, `smells_ref._matches_any`) into one helper that handles zero-subdirectory `/**/` patterns (`app/**/*.tsx` matching `app/page.tsx`) consistently across `exclude_paths`, `security_patterns`, `server_only_patterns`, and `review_skills`.
 - **Bare-repo linked worktree auto-matching (`profile.py`):** `match_profile_for_repo()` runs `git rev-parse --git-common-dir --show-prefix` on both `target_repo` and each `profile.repo_path` and matches on `(resolved_common_dir, show_prefix)` (with a safe fallback when a profile's `repo_path` does not exist). This supports both bare-repo linked task worktrees (`repos/<name>.git` + `worktrees/<name>/<task>`) and multi-profile monorepos cleanly.
 
+### 7.5 Official-Tool Hybrid Backends (v0.3)
+
+Because `LanguageIR` decouples static parsing from `ArchitectureEvaluator`, `NextJsBoundaryCheck`, `store.py`, and `cli.py`, TypeScript and Go analyzers support an optional official-tool backend controlled per language via `analyzer_backends:` (`auto` default, `treesitter`, or `official`, with shared `timeout_sec: 30`):
+
+- **TypeScript (`ts_official` via Node + target `typescript` Compiler API):**
+  - Invokes a bundled ESM helper (`src/waltz_smell_audit/languages/scripts/ts_ir_extract.mjs`) **once per scan**, streaming `{repoRoot, files}` over stdin JSON and reading `LanguageIR` JSON from stdout.
+  - Resolves `typescript` via `createRequire(path.join(searchDir, "__waltz_resolver__.cjs"))` (searching `repoRoot` and `scan_roots.typescript`/`javascript`, supporting hoisted monorepo `node_modules`) and branches on the installed major API shape:
+    - **TypeScript <= 6.x (classic JS compiler):** uses `ts.createSourceFile`, `ts.parseJsonConfigFileContent`, and `ts.resolveModuleName` with `ts.createModuleResolutionCache`.
+    - **TypeScript 7.x (`typescript-go` native RPC API):** uses `typescript/unstable/sync` (`new sync.API({ cwd: repoRoot })`, `updateSnapshot`, `getSourceFile`, `getSyntacticDiagnostics`, batched `getSymbolAtLocation` on import specifiers, always closing `api.close()` in `finally`).
+  - Eliminates grammar-version false `syntax-error`s (e.g., TS 7.x syntax) and natively handles `package.json` `exports`, monorepo workspaces, and full `tsconfig.json` inheritance, while mapping in-repo ambient `declare module` `.d.ts`/`.d.mts`/`.d.cts` targets back to `external_pkg`.
+  - **Trust & isolation boundary:** runs with `cwd=repoRoot`, minimal whitelisted env (`PATH`, `HOME`, `LANG`, `LC_ALL`, `TMPDIR`, `NODE_ENV=production`), and explicit `timeout_sec`, writing zero files to `repoRoot`. Never executes target source files or build scripts; note that TS 7.x `typescript/unstable/sync` spawns the native `@typescript/typescript-<platform>-<arch>` (`tsgo --api`) binary from target `node_modules` (whereas TS <= 6.x runs pure JS in Node). Users auditing untrusted repositories can set `analyzer_backends.typescript: treesitter` to guarantee zero `node_modules` execution.
+  - **Fallback:** in `auto` mode, falls back cleanly to `tree-sitter-typescript` when `node` or target `typescript` is absent or fails; in `official` mode, fails explicitly with exit code `1`.
+
+- **Go (`go_official` hybrid graph via `go list -mod=readonly -e -deps -json=...`):**
+  - Keeps in-process `tree-sitter-go` for per-file `FunctionMetric` LOC, syntax errors, and Stage 4 snippets/test names, while overlaying compiler-exact package import edges (`Dir`, `ImportPath`, `Imports`, `GoFiles`, `CgoFiles`, `IgnoredGoFiles`, `Standard`, `Module`, `Error`) from `go list -mod=readonly -e -deps -json=...` (using pattern `work` under `go.work` and `./...` per discovered `mod_dir`, retrying with `GOWORK=off` for modules outside `go.work`). Handles `go.work`, local `replace` directives, `CgoFiles`, and build-tag-excluded `IgnoredGoFiles` accurately.
+  - **Isolation:** passes `-mod=readonly` on the CLI and sets `GOPROXY=off`, `GOSUMDB=off`, `GOTOOLCHAIN=local` (preventing Go 1.21+ automatic toolchain downloads), minimal whitelisted env (preserving read-only `GOPATH`/`GOMODCACHE`/`GOCACHE`), and explicit `timeout_sec` so `go list` never accesses the network or mutates `go.mod`/`go.sum`.
+  - **Fallback:** in `auto` mode, falls back cleanly to pure `tree-sitter-go` + `go.mod` parsing when `go` is unavailable, `go list` exits non-zero, or zero valid in-repo packages decode; in `official` mode, fails explicitly with exit code `1`.
+
+`Stage0Result.stats["backends"]` records the active backend for every language that parsed at least one file (e.g. `{"typescript": "official", "go": "official"}` or `"treesitter"`).
+
 ## 8. Pluggable Review Skill Packs (Stage 1 & Stage 2)
 
 Stage 1 replaces the hard-coded `code-smells-skill` assumption with pluggable `ReviewSkillPack` entries configured under `review_skills:` in the repo profile.
@@ -248,3 +268,8 @@ Tracked in `docs/exec-plans/completed/multi-language-and-pluggable-skills.md`:
 2. **M2 — Pluggable `review_skills` (`merged` & `parallel`):** Generalize `smells_ref.py` into `SkillLoader` strategies (`code_smells_v1`, `generic_skill` with deterministic heading slugs), add path-filtered `review_skills` config with legacy `code_smells:` fallback, implement all-or-nothing bounded parallel Stage 1 workers, and add `(file_path, symbol_name)` Stage 2 pre-chunk sorting + fingerprint deduplication.
 3. **M3 — Go Language Support:** Add `tree-sitter-go` analyzer, `go.mod` internal/external package resolution, `<ReceiverType>.<MethodName>` identity, co-located `*_test.go` exclusion & mirror check, isolated `go_coverprofile` coverage runner, Stage 4 Go symbol/test extraction, and an example Go profile.
 4. **M4 — TypeScript / Next.js Support:** Upgrade TS/JS analyzer with `tree-sitter-typescript` (TS/TSX), JSONC `tsconfig.json` `extends`/`paths` & extension/index/ESM resolution, `import type` exclusion, barrel re-exports, transitive Next.js `'use client'` → server-only boundary check (exempting `'use server'`), isolated `js_coverage_summary` coverage runner, Stage 4 TS/TSX extraction, and an example Next.js profile.
+
+### v0.3 Official-Tool Hybrid Backends (Planned)
+Tracked in `docs/exec-plans/active/official-tool-hybrid-backends.md`:
+1. **M1 — TypeScript Official Compiler API Backend & Backend Config:** Add `AnalyzerBackendConfig` (`auto | treesitter | official`, `timeout_sec`), bundled `ts_ir_extract.mjs` single-invocation helper, `ts_official.py` integration with `auto` fallback to `tree-sitter-typescript`, and `Stage0Result.stats["backends"]`.
+2. **M2 — Go `go list -e -json` Hybrid Graph Backend & Operator Docs:** Add read-only `go_official.py` (`GOPROXY=off`, `GOSUMDB=off`, `GOFLAGS=-mod=readonly`) overlaying compiler-exact package edges onto `tree-sitter-go` file metrics, plus `OPERATOR.md` updates.
