@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -111,8 +111,45 @@ def _scan_security_patterns(profile: RepoProfile, scanned_files: list[Path]) -> 
     return findings
 
 
+_JS_TS_TEST_RE = re.compile(r"\.(?:test|spec)\.[^.]+$")
+
+
+def _package_test_pattern(language: str) -> str:
+    """Return a language-appropriate glob label for package-level unit test checks."""
+    if language == "go":
+        return "*_test.go"
+    if language == "python":
+        return "test_*.py"
+    if language in ("typescript", "javascript"):
+        return "*.{test,spec}.*"
+    return "*test*"
+
+
+def _has_package_test_file(test_dir: Path, language: str) -> bool:
+    """Return True when ``test_dir`` contains at least one unit test file for ``language``."""
+    if not test_dir.is_dir():
+        return False
+    if language == "go":
+        return any(p.is_file() and p.name.endswith("_test.go") for p in test_dir.iterdir())
+    if language == "python":
+        return any(
+            p.is_file() and p.name.startswith("test_") and p.suffix == ".py"
+            for p in test_dir.iterdir()
+        )
+    if language in ("typescript", "javascript"):
+        if any(p.is_file() and _JS_TS_TEST_RE.search(p.name) for p in test_dir.iterdir()):
+            return True
+        tests_subdir = test_dir / "__tests__"
+        if tests_subdir.is_dir():
+            return any(
+                p.is_file() and _JS_TS_TEST_RE.search(p.name) for p in tests_subdir.iterdir()
+            )
+        return False
+    return any(p.is_file() and "test" in p.name.lower() for p in test_dir.iterdir())
+
+
 def _scan_test_mirrors(profile: RepoProfile) -> list[RawFinding]:
-    """Verify mirrored unit tests using each rule's registered LanguageAnalyzer."""
+    """Verify file-level or package-level unit tests using each rule's registered LanguageAnalyzer."""
     findings: list[RawFinding] = []
     repo_path = profile.repo_path
 
@@ -123,6 +160,8 @@ def _scan_test_mirrors(profile: RepoProfile) -> list[RawFinding]:
         src_root = repo_path / rule.source_root
         if not src_root.exists():
             continue
+
+        dir_groups: dict[Path, list[str]] = defaultdict(list)
         for f in sorted(src_root.rglob("*")):
             if not f.is_file() or f.suffix not in analyzer.suffixes:
                 continue
@@ -134,6 +173,12 @@ def _scan_test_mirrors(profile: RepoProfile) -> list[RawFinding]:
                 continue
             if not analyzer.is_production_source(rel):
                 continue
+
+            if rule.granularity == "package":
+                sub_dir = f.relative_to(src_root).parent
+                dir_groups[sub_dir].append(rel)
+                continue
+
             expected_rel = analyzer.resolve_mirror_test(profile, rule, rel_path)
             if expected_rel is None:
                 continue
@@ -151,6 +196,30 @@ def _scan_test_mirrors(profile: RepoProfile) -> list[RawFinding]:
                         summary=f"Missing mirrored unit test: expected {expected_posix}",
                         metric_value=1.0,
                         is_count_metric=True,
+                    )
+                )
+
+        if rule.granularity == "package":
+            pattern_label = _package_test_pattern(rule.language)
+            for sub_dir, dir_files in sorted(dir_groups.items()):
+                test_dir_rel = Path(rule.test_root) / sub_dir
+                if _has_package_test_file(repo_path / test_dir_rel, rule.language):
+                    continue
+                sorted_files = sorted(dir_files)
+                test_dir_posix = test_dir_rel.as_posix()
+                findings.append(
+                    RawFinding(
+                        stage="test",
+                        rule_id="missing-package-test",
+                        category="test-coverage",
+                        severity="minor",
+                        confidence="high",
+                        file_path=sorted_files[0],
+                        symbol_name=f"{test_dir_posix}/{pattern_label}",
+                        summary=f"Missing package-level unit test in {test_dir_posix}",
+                        metric_value=1.0,
+                        is_count_metric=True,
+                        details={"files": sorted_files},
                     )
                 )
     return findings

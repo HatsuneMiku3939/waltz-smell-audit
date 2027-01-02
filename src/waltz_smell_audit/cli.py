@@ -132,6 +132,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 
                 stage12_stats: dict[str, Any] = {"skipped": True}
                 reconcile_s12: dict[str, int] = {}
+                stage12_scanned_files: set[str] = set()
                 if not args.arch_only:
                     explicit_files = (
                         select_git_changed_files(profile.repo_path, args.since, s0.file_snapshots)
@@ -158,6 +159,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                         diff_base_ref=diff_base_ref,
                     )
                     stage12_stats = s12.stats
+                    stage12_scanned_files = set(s12.scanned_files)
                     reconcile_s12 = store.reconcile_findings(
                         repo_name=profile.name,
                         run_id=run_id,
@@ -167,10 +169,15 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                         file_locs=file_locs,
                         policy=profile.deterioration,
                         resolve_missing=True,
-                        scanned_files=set(s12.scanned_files),
+                        scanned_files=stage12_scanned_files,
                     )
 
-                store.upsert_file_snapshots(profile.name, run_id, s0.file_snapshots)
+                store.upsert_file_snapshots(
+                    profile.name,
+                    run_id,
+                    s0.file_snapshots,
+                    stage12_scanned_files=stage12_scanned_files,
+                )
                 stage_stats = {
                     "stage0": s0.stats,
                     "reconcile_stage0": reconcile_s0,

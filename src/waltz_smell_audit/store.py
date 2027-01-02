@@ -130,6 +130,7 @@ CREATE TABLE IF NOT EXISTS file_snapshots (
     repo_name TEXT NOT NULL,
     file_path TEXT NOT NULL,
     content_sha256 TEXT NOT NULL,
+    stage12_sha256 TEXT,
     loc INTEGER NOT NULL,
     last_scanned_run_id INTEGER NOT NULL,
     updated_at TEXT NOT NULL,
@@ -218,6 +219,20 @@ class AuditStore:
                 conn.execute(
                     "ALTER TABLE triage_decisions ADD COLUMN with_safety_net INTEGER NOT NULL DEFAULT 0"
                 )
+            fs_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(file_snapshots)").fetchall()
+            }
+            if "stage12_sha256" not in fs_cols:
+                conn.execute("ALTER TABLE file_snapshots ADD COLUMN stage12_sha256 TEXT")
+                conn.execute(
+                    """
+                    UPDATE file_snapshots
+                    SET stage12_sha256 = content_sha256
+                    WHERE last_scanned_run_id IN (
+                        SELECT id FROM runs WHERE mode != 'arch-only'
+                    )
+                    """
+                )
 
     @contextmanager
     def acquire_lock(self) -> Iterator[None]:
@@ -271,27 +286,55 @@ class AuditStore:
     def get_file_snapshots(self, repo_name: str) -> dict[str, dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT file_path, content_sha256, loc, last_scanned_run_id FROM file_snapshots WHERE repo_name = ?",
+                """
+                SELECT file_path, content_sha256, stage12_sha256, loc, last_scanned_run_id
+                FROM file_snapshots
+                WHERE repo_name = ?
+                """,
                 (repo_name,),
             ).fetchall()
         return {str(r["file_path"]): dict(r) for r in rows}
 
     def upsert_file_snapshots(
-        self, repo_name: str, run_id: int, snapshots: dict[str, tuple[str, int]]
+        self,
+        repo_name: str,
+        run_id: int,
+        snapshots: dict[str, tuple[str, int]],
+        *,
+        stage12_scanned_files: set[str] | None = None,
     ) -> None:
         now = utc_now_iso()
         with self._connect() as conn:
             conn.executemany(
                 """
-                INSERT INTO file_snapshots (repo_name, file_path, content_sha256, loc, last_scanned_run_id, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO file_snapshots (
+                    repo_name, file_path, content_sha256, stage12_sha256,
+                    loc, last_scanned_run_id, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(repo_name, file_path) DO UPDATE SET
                     content_sha256 = excluded.content_sha256,
+                    stage12_sha256 = COALESCE(
+                        excluded.stage12_sha256, file_snapshots.stage12_sha256
+                    ),
                     loc = excluded.loc,
                     last_scanned_run_id = excluded.last_scanned_run_id,
                     updated_at = excluded.updated_at
                 """,
-                [(repo_name, fp, sha, loc, run_id, now) for fp, (sha, loc) in snapshots.items()],
+                [
+                    (
+                        repo_name,
+                        fp,
+                        sha,
+                        sha
+                        if (stage12_scanned_files is not None and fp in stage12_scanned_files)
+                        else None,
+                        loc,
+                        run_id,
+                        now,
+                    )
+                    for fp, (sha, loc) in snapshots.items()
+                ],
             )
 
     def _latest_ignore_baseline(

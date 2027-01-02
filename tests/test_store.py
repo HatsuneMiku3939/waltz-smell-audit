@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -279,3 +280,77 @@ def test_scoped_incremental_resolution_and_deleted_files(tmp_path: Path) -> None
         scanned_files=set(),
     )
     assert store.get_pending("demo")["resolved_in_latest_run_count"] == 0
+
+
+def test_schema_migration_adds_and_backfills_stage12_sha256(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                repo_name TEXT NOT NULL,
+                repo_path TEXT NOT NULL,
+                git_sha TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                exit_code INTEGER,
+                stage_stats_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE TABLE file_snapshots (
+                repo_name TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                content_sha256 TEXT NOT NULL,
+                loc INTEGER NOT NULL,
+                last_scanned_run_id INTEGER NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (repo_name, file_path)
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO runs (id, repo_name, repo_path, git_sha, mode, started_at) "
+            "VALUES (1, 'demo', '/tmp/demo', 'sha1', 'arch-only', '2026-01-01T00:00:00+00:00')"
+        )
+        conn.execute(
+            "INSERT INTO runs (id, repo_name, repo_path, git_sha, mode, started_at) "
+            "VALUES (2, 'demo', '/tmp/demo', 'sha2', 'incremental', '2026-01-02T00:00:00+00:00')"
+        )
+        conn.execute(
+            "INSERT INTO file_snapshots "
+            "(repo_name, file_path, content_sha256, loc, last_scanned_run_id, updated_at) "
+            "VALUES ('demo', 'pkg/arch_only.py', 'sha_arch', 10, 1, '2026-01-01T00:00:00+00:00')"
+        )
+        conn.execute(
+            "INSERT INTO file_snapshots "
+            "(repo_name, file_path, content_sha256, loc, last_scanned_run_id, updated_at) "
+            "VALUES ('demo', 'pkg/scanned.py', 'sha_inc', 20, 2, '2026-01-02T00:00:00+00:00')"
+        )
+
+    store = AuditStore(db_path)
+    snaps = store.get_file_snapshots("demo")
+    assert snaps["pkg/arch_only.py"]["content_sha256"] == "sha_arch"
+    assert snaps["pkg/arch_only.py"]["stage12_sha256"] is None
+    assert snaps["pkg/scanned.py"]["content_sha256"] == "sha_inc"
+    assert snaps["pkg/scanned.py"]["stage12_sha256"] == "sha_inc"
+
+    # Subsequent arch-only upsert updates content_sha256 & loc while preserving stage12_sha256
+    r3 = store.start_run("demo", "/tmp/demo", "sha3", "arch-only")
+    store.upsert_file_snapshots(
+        "demo",
+        r3,
+        {"pkg/scanned.py": ("sha_new", 25), "pkg/arch_only.py": ("sha_arch", 10)},
+        stage12_scanned_files=set(),
+    )
+    snaps_after = store.get_file_snapshots("demo")
+    assert snaps_after["pkg/scanned.py"]["content_sha256"] == "sha_new"
+    assert snaps_after["pkg/scanned.py"]["loc"] == 25
+    assert snaps_after["pkg/scanned.py"]["stage12_sha256"] == "sha_inc"
+    assert snaps_after["pkg/arch_only.py"]["stage12_sha256"] is None
+
+    # Re-opening store is idempotent
+    store_reopened = AuditStore(db_path)
+    assert (
+        store_reopened.get_file_snapshots("demo")["pkg/scanned.py"]["stage12_sha256"] == "sha_inc"
+    )

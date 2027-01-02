@@ -71,7 +71,8 @@ analyzer_backends:
   - Go: overlays compiler-exact package edges and build-tag-excluded files from offline, read-only `go list -mod=readonly -e -deps` (`GOPROXY=off`, `GOSUMDB=off`, `GOTOOLCHAIN=local`) onto `tree-sitter-go` function metrics.
 - **`treesitter`:** Forces pure in-process `tree-sitter` with zero subprocess calls. Use this for offline fixtures or untrusted repositories where executing target `node_modules` or external toolchains is undesirable.
 - **`official`:** Strict compiler-backed mode; exits with code `1` (`EXIT_ERROR`) if the toolchain is missing, times out past `timeout_sec`, or fails.
-- **JSON output (`stage0.backends`):** `scan --json` and `review --json` report the active backend per scanned language under `stage0.backends` (for example, `{"typescript": "official", "go": "official"}` or `"treesitter"`).
+- **JSON output (`stage0.backends`):** `scan --json` and `review --json` report the active backend per scanned language under `stage0.backends` (for example, `{"python": "ast", "typescript": "official", "go": "official"}` or `"treesitter"`).
+- **Test mirror granularity (`test_coverage.mirror_rules[].granularity`):** Defaults to `file` (1:1 mirrored unit test per production file, emitting `missing-mirror-test`). Set `granularity: package` (recommended for idiomatic Go services) to verify at least one unit test file exists in the corresponding directory under `test_root` (`*_test.go` for Go, `test_*.py` for Python, `*.test.*` / `*.spec.*` / `__tests__/*.{test,spec}.*` for TS/JS), emitting one `missing-package-test` finding per untested package directory.
 
 ## 3. Standard Operating Loop
 
