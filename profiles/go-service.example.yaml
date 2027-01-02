@@ -18,7 +18,18 @@ exclude_paths:
   - bin/**
   - dist/**
 
-# Stage-specific agy model overrides (validated against `agy models`)
+# Stage 0 static analyzer backends (auto | treesitter | official)
+analyzer_backends:
+  go: auto
+  timeout_sec: 30
+
+# Stage 1/2/4 isolated LLM worker backend (agy | claude | codex)
+worker:
+  backend: agy
+  # binary: agy
+  timeout_sec: 180
+
+# Stage-specific worker model overrides
 models:
   stage1_scan: gemini-4-hydrogen-low
   stage2_verify: gemini-4-neon-medium
