@@ -16,6 +16,10 @@ from waltz_smell_audit.languages.base import (
     SyntaxErrorRecord,
     bound_lines,
 )
+from waltz_smell_audit.languages.ts_official import (
+    extract_typescript_ir_official,
+    is_ts_official_available,
+)
 from waltz_smell_audit.languages.tsconfig import TsModuleResolver
 from waltz_smell_audit.profile import RepoProfile, TestMirrorRule
 
@@ -405,6 +409,21 @@ class TypeScriptAnalyzer:
         return not path.stem.endswith((".test", ".spec"))
 
     def collect_and_parse(self, profile: RepoProfile, files: list[Path]) -> LanguageIR:
+        """Parse TS/TSX/JS/JSX/MJS files using configured official or tree-sitter backend."""
+        backend = profile.analyzer_backends.typescript
+        timeout_sec = profile.analyzer_backends.timeout_sec
+        if backend == "treesitter":
+            return self._collect_and_parse_treesitter(profile, files)
+        if backend == "official":
+            return extract_typescript_ir_official(profile, files, timeout_sec=timeout_sec)
+        if is_ts_official_available(profile):
+            try:
+                return extract_typescript_ir_official(profile, files, timeout_sec=timeout_sec)
+            except RuntimeError:
+                return self._collect_and_parse_treesitter(profile, files)
+        return self._collect_and_parse_treesitter(profile, files)
+
+    def _collect_and_parse_treesitter(self, profile: RepoProfile, files: list[Path]) -> LanguageIR:
         """Parse TS/TSX/JS/JSX/MJS files into a normalized LanguageIR with ``is_frontend=True``."""
         repo_path = profile.repo_path
         resolver = TsModuleResolver(repo_path)
@@ -454,6 +473,7 @@ class TypeScriptAnalyzer:
             unit_to_files=unit_to_files,
             file_snapshots=file_snapshots,
             syntax_errors=syntax_errors,
+            backend_used="treesitter",
         )
 
     def resolve_mirror_test(

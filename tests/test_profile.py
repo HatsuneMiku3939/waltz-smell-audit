@@ -9,6 +9,8 @@ import pytest
 
 from waltz_smell_audit.profile import (
     DEFAULT_SMELLS_SKILL_DIR,
+    VALID_ANALYZER_BACKENDS,
+    AnalyzerBackendConfig,
     CoverageConfig,
     DeteriorationPolicy,
     ProfileError,
@@ -308,6 +310,62 @@ def test_review_skills_validation_errors(
     yaml_path = tmp_path / "invalid.yaml"
     yaml_path.write_text(
         f"name: invalid\nrepo_path: {tmp_path}\nreview_skills:\n  {review_skills_yaml}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ProfileError, match=match):
+        load_profile(str(yaml_path))
+
+
+def test_analyzer_backends_parsing_and_defaults(tmp_path: Path) -> None:
+    assert VALID_ANALYZER_BACKENDS == ("auto", "treesitter", "official")
+
+    default_yaml = tmp_path / "default.yaml"
+    default_yaml.write_text(f"name: default\nrepo_path: {tmp_path}\n", encoding="utf-8")
+    default_profile = load_profile(str(default_yaml))
+    assert default_profile.analyzer_backends == AnalyzerBackendConfig(
+        typescript="auto", go="auto", timeout_sec=30
+    )
+
+    custom_yaml = tmp_path / "custom.yaml"
+    custom_yaml.write_text(
+        f"""
+name: custom
+repo_path: {tmp_path}
+analyzer_backends:
+  typescript: official
+  go: treesitter
+  timeout_sec: 45
+""",
+        encoding="utf-8",
+    )
+    custom_profile = load_profile(str(custom_yaml))
+    assert custom_profile.analyzer_backends == AnalyzerBackendConfig(
+        typescript="official", go="treesitter", timeout_sec=45
+    )
+
+
+@pytest.mark.parametrize(
+    ("backends_yaml", "match"),
+    [
+        ("analyzer_backends: treesitter", "Invalid 'analyzer_backends' section"),
+        ("analyzer_backends:\n  typescript: bogus", "Invalid analyzer backend for 'typescript'"),
+        ("analyzer_backends:\n  typescript: null", "Invalid analyzer backend for 'typescript'"),
+        ("analyzer_backends:\n  typescript: true", "Invalid analyzer backend for 'typescript'"),
+        ("analyzer_backends:\n  go: native", "Invalid analyzer backend for 'go'"),
+        ("analyzer_backends:\n  go: null", "Invalid analyzer backend for 'go'"),
+        ("analyzer_backends:\n  timeout_sec: 0", "timeout_sec"),
+        ("analyzer_backends:\n  timeout_sec: -5", "timeout_sec"),
+        ("analyzer_backends:\n  timeout_sec: null", "timeout_sec"),
+        ("analyzer_backends:\n  timeout_sec: true", "timeout_sec"),
+        ("analyzer_backends:\n  timeout_sec: '30'", "timeout_sec"),
+    ],
+)
+def test_analyzer_backends_validation_errors(
+    tmp_path: Path, backends_yaml: str, match: str
+) -> None:
+    yaml_path = tmp_path / "bad_backends.yaml"
+    yaml_path.write_text(
+        f"name: bad\nrepo_path: {tmp_path}\n{backends_yaml}\n",
         encoding="utf-8",
     )
     with pytest.raises(ProfileError, match=match):

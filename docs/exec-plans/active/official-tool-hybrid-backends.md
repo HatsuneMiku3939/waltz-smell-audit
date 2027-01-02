@@ -13,7 +13,7 @@ A user can verify the outcome end-to-end by running `waltz-smell-audit scan --pr
 ## Progress
 
 - [x] (2027-01-01 18:10Z) Updated `docs/DESIGN.md` with Section 7.5 (Official-Tool Hybrid Backends) and authored this ExecPlan, then refined both after live-verified advisor review against TypeScript 7.0.2 and Go 1.26.5 toolchains.
-- [ ] Milestone 1: `AnalyzerBackendConfig` in `profile.py`, `Stage0Result.stats["backends"]`, and TypeScript official Compiler API hybrid backend (`ts_official.py` + bundled `ts_ir_extract.mjs` supporting both TS <= 6.x and TS 7.x `typescript/unstable/sync`).
+- [x] (2027-01-01 18:24Z) Milestone 1: `AnalyzerBackendConfig` in `profile.py`, `Stage0Result.stats["backends"]`, and TypeScript official Compiler API hybrid backend (`ts_official.py` + bundled `ts_ir_extract.mjs` supporting both TS <= 6.x and TS 7.x `typescript/unstable/sync`).
 - [ ] Milestone 2: Go `go list -mod=readonly -e -deps -json=...` offline read-only hybrid graph backend (`go_official.py`), `OPERATOR.md` update, and live verification on real TypeScript and Go repositories.
 
 ## Surprises & Discoveries
@@ -127,6 +127,14 @@ Baseline before v0.3 (`master` at `37f8b12`):
     .venv/bin/pytest -rs   # 81 passed in 0.80s
     # Local TS 7.0.2 test repo (tree-sitter): 182 ts_files, 1 false syntax-error
     # Local Go 1.26.5 test repo (tree-sitter): 92 go_files, 0 syntax-errors
+
+Milestone 1 verification (`feat/v03-m1-ts-official`):
+
+    .venv/bin/ruff check src tests            # All checks passed!
+    .venv/bin/ruff format --check src tests   # 45 files already formatted
+    .venv/bin/pytest -rs                      # 98 passed in 0.86s (0 skipped)
+    # self-dogfood review --repo . --base master --arch-only: blocking_count=0, advisory_count=0
+    # Local TS 7.0.2 test repo (182 files): backends.typescript="official", 0 syntax-errors, clean git status
 
 Update this section with concise transcripts as each milestone completes.
 
