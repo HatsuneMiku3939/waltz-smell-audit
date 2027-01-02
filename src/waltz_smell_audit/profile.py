@@ -16,6 +16,7 @@ DEFAULT_SMELLS_SKILL_DIR = (
 )
 VALID_SKILL_MODES = ("merged", "parallel")
 VALID_SKILL_LOADERS = ("code_smells_v1", "generic_skill")
+VALID_ANALYZER_BACKENDS = ("auto", "treesitter", "official")
 
 
 def get_user_profiles_dir() -> Path:
@@ -114,6 +115,13 @@ class ReviewSkillsConfig:
 
 
 @dataclass(frozen=True)
+class AnalyzerBackendConfig:
+    typescript: str = "auto"
+    go: str = "auto"
+    timeout_sec: int = 30
+
+
+@dataclass(frozen=True)
 class DeteriorationPolicy:
     metric_growth_ratio: float = 0.20
     file_loc_growth_ratio: float = 0.20
@@ -147,6 +155,7 @@ class RepoProfile:
     nextjs: NextJsBoundaryConfig | None = None
     coverage: CoverageConfig | None = None
     review_skills: ReviewSkillsConfig | None = None
+    analyzer_backends: AnalyzerBackendConfig = field(default_factory=AnalyzerBackendConfig)
 
     def effective_coverage_config(self) -> CoverageConfig | None:
         """Return explicit coverage config or synthesize pytest_json from legacy pytest_cmd."""
@@ -433,6 +442,36 @@ def _parse_review_skills(raw_cfg: Any, profile_path: Path) -> ReviewSkillsConfig
     )
 
 
+def _parse_analyzer_backends(raw_cfg: Any, profile_path: Path) -> AnalyzerBackendConfig:
+    """Parse and validate optional top-level ``analyzer_backends`` configuration."""
+    if raw_cfg is None:
+        return AnalyzerBackendConfig()
+    if not isinstance(raw_cfg, dict):
+        raise ProfileError(f"Invalid 'analyzer_backends' section in {profile_path}")
+
+    parsed_modes: dict[str, str] = {}
+    for lang in ("typescript", "go"):
+        val = raw_cfg.get(lang, "auto")
+        if not isinstance(val, str) or val.strip() not in VALID_ANALYZER_BACKENDS:
+            raise ProfileError(
+                f"Invalid analyzer backend for '{lang}' in {profile_path}: {val!r} "
+                f"(expected one of {', '.join(VALID_ANALYZER_BACKENDS)})"
+            )
+        parsed_modes[lang] = val.strip()
+
+    timeout_sec = _require_int(
+        raw_cfg.get("timeout_sec", 30),
+        field_name="analyzer_backends.timeout_sec",
+        minimum=1,
+        profile_path=profile_path,
+    )
+    return AnalyzerBackendConfig(
+        typescript=parsed_modes["typescript"],
+        go=parsed_modes["go"],
+        timeout_sec=timeout_sec,
+    )
+
+
 def load_profile(profile_ref: str, profiles_dir: Path | None = None) -> RepoProfile:
     """Load and validate a repository audit profile YAML."""
     path = resolve_profile_path(profile_ref, profiles_dir=profiles_dir)
@@ -502,6 +541,7 @@ def load_profile(profile_ref: str, profiles_dir: Path | None = None) -> RepoProf
     test_raw = raw.get("test_coverage") or {}
     mirror_rules, coverage = _parse_test_coverage(test_raw)
     review_skills = _parse_review_skills(raw.get("review_skills"), path)
+    analyzer_backends = _parse_analyzer_backends(raw.get("analyzer_backends"), path)
 
     return RepoProfile(
         name=name,
@@ -531,4 +571,5 @@ def load_profile(profile_ref: str, profiles_dir: Path | None = None) -> RepoProf
         nextjs=nextjs,
         coverage=coverage,
         review_skills=review_skills,
+        analyzer_backends=analyzer_backends,
     )

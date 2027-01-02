@@ -299,6 +299,7 @@ def run_stage0(profile: RepoProfile, *, with_cov: bool = False) -> Stage0Result:
     findings: list[RawFinding] = []
     all_scanned_files: list[Path] = []
     counts = {"python_files": 0, "go_files": 0, "js_files": 0, "ts_files": 0}
+    backends: dict[str, str] = {}
 
     for lang_name, analyzer in ANALYZER_REGISTRY.items():
         roots = _language_roots(profile, lang_name)
@@ -316,6 +317,7 @@ def run_stage0(profile: RepoProfile, *, with_cov: bool = False) -> Stage0Result:
         if not files:
             continue
         ir = analyzer.collect_and_parse(profile, files)
+        backends[lang_name] = ir.backend_used
         file_snapshots.update(ir.file_snapshots)
         findings.extend(evaluate_architecture(profile, ir))
         if lang_name == "typescript" and any(
@@ -331,6 +333,7 @@ def run_stage0(profile: RepoProfile, *, with_cov: bool = False) -> Stage0Result:
     deduped = deduplicate_findings(findings)
     stats: dict[str, Any] = {
         **counts,
+        "backends": backends,
         "stage0_findings": len(deduped),
         "with_cov": with_cov,
     }

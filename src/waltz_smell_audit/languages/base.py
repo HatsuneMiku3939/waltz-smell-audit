@@ -62,6 +62,7 @@ class LanguageIR:
     unit_to_files: dict[str, list[str]]
     file_snapshots: dict[str, tuple[str, int]]
     syntax_errors: list[SyntaxErrorRecord]
+    backend_used: str = "treesitter"
 
 
 class LanguageAnalyzer(Protocol):
